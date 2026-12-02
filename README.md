@@ -10,109 +10,109 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT" /></a>
 </p>
 
-Лёгкий нативный виджет медиаплеера для панели задач Windows 10/11 в стиле **Fluent Design**.  
-Работает с любым плеером, поддерживающим Windows SMTC (Spotify, Яндекс Музыка, Chrome, Edge, Firefox, Telegram, VLC, AIMP, Apple Music и др.).
+Lightweight native taskbar media player widget for Windows 10/11 styled with **Fluent Design**.  
+Works with any player that supports Windows SMTC (Spotify, Yandex Music, Chrome, Edge, Firefox, Telegram, VLC, AIMP, Apple Music, and more).
 
 ---
 
-## Возможности
+## Features
 
-- **Компактная панель на панели задач** — обложка трека с мини-эквалайзером, название и исполнитель (с бегущей строкой при наведении), кнопки управления и интерактивная полоса прогресса с перетаскиванием.
-- **Всплывающее Fluent-окно** — крупная обложка с мягкой тенью и динамическим свечением в цвет обложки, предпросмотр времени при наведении на прогресс-бар, кнопки **Shuffle** и **Repeat**.
-- **Кастомное Fluent-меню в трее и по ПКМ** — тёмная/светлая тема, скруглённые углы Windows 11, иконки Segoe Fluent Icons, живой статус трека в шапке и быстрое управление.
-- **Живой аудио-визуализатор спектра (FFT)** — работает через `WasapiLoopbackCapture` только пока открыто всплывающее окно и играет музыка (можно отключить в меню).
-- **Мульти-сессии** — мгновенное переключение между несколькими открытыми источниками звука (например, Spotify / Chrome / Telegram) прямо из шапки окна или меню.
-- **Умная громкость приложения (Core Audio / WASAPI)** — регулирует громкость именно играющего приложения с поддержкой системного `Mute` (или общую громкость системы, если сессия не найдена).
-- **Регулировка громкости колёсиком прямо на панели задач** — с встроенным OSD-индикатором внутри виджета.
-- **Гибкое расположение и темы** — пресеты позиции (`Слева`, `После кнопки «Пуск»`, `Перед треем`) или свободное перетаскивание **`Ctrl + ЛКМ`**, выбор ширины (280 / 360 / 440 px), системная / тёмная / светлая тема, автоскрытие в полноэкранных приложениях и играх, автозапуск с Windows.
+- **Compact taskbar widget** — track cover art with a mini equalizer badge, title & artist (with hover marquee scrolling), playback controls, and an interactive draggable progress bar.
+- **Fluent flyout window** — large album artwork with a soft shadow and dynamic cover-colored ambient glow, hover time preview on the progress bar, plus **Shuffle** and **Repeat** controls.
+- **Custom Fluent tray & right-click menu** — dark/light theme support, Windows 11 rounded corners, Segoe Fluent Icons, live track status in the header, and quick controls.
+- **Live FFT audio spectrum visualizer** — powered by `WasapiLoopbackCapture`, runs only while the flyout is open and audio is playing (can be disabled in the menu).
+- **Multi-session support** — instant switching between multiple active audio sources (e.g., Spotify, Chrome, Telegram) right from the flyout header or context menu.
+- **Smart per-app volume control (Core Audio / WASAPI)** — controls the volume of the active media app with system `Mute` support (falling back to system master volume if no matching session is found).
+- **Taskbar scroll-wheel volume** — adjust volume right over the widget with a built-in inline OSD indicator.
+- **Flexible placement & theming** — position presets (`Left`, `After Start button`, `Before system tray`) or free positioning via **`Ctrl + Left Click` drag**, width presets (280 / 360 / 440 px), System / Dark / Light themes, auto-hide in fullscreen apps and games, and Start with Windows.
 
 ---
 
-## Управление и горячие клавиши
+## Controls & Keyboard Shortcuts
 
-### На виджете панели задач
-| Действие | Результат |
+### Taskbar Widget
+| Action | Result |
 |---|---|
-| **ЛКМ по обложке / тексту** | Открыть или закрыть всплывающее окно |
-| **Средний клик (СКМ)** | Play / Pause |
-| **Колёсико мыши** | Громкость активного плеера (+ встроенный OSD) |
-| **ЛКМ / перетаскивание полосы прогресса** | Перемотка трека |
-| **Ctrl + перетаскивание** | Переместить виджет по панели задач |
-| **ПКМ по виджету или иконке в трее** | Fluent-меню настроек, переключение источников, выход |
+| **Left-click cover / text** | Open or close the flyout window |
+| **Middle-click** | Play / Pause |
+| **Mouse wheel** | Adjust active player volume (+ inline OSD) |
+| **Left-click / drag progress bar** | Seek within track |
+| **Ctrl + drag** | Reposition the widget along the taskbar |
+| **Right-click widget or tray icon** | Fluent settings menu, switch sources, exit |
 
-### Во всплывающем окне
-| Клавиша | Действие |
+### Flyout Window
+| Shortcut | Action |
 |---|---|
 | `Space` / `K` | Play / Pause |
-| `←` / `→` | Перемотка на −5 / +5 секунд |
-| `Ctrl + ←` / `Ctrl + →` или `J` / `L` | Предыдущий / следующий трек |
-| `↑` / `↓` или колёсико мыши | Громкость ±5% |
-| `M` | Выключить / вернуть звук (Mute) |
-| `S` | Перемешать (Shuffle) |
-| `R` | Повтор (Выкл → Список → Трек) |
-| `Esc` | Закрыть окно |
-| **Клик по обложке или кнопке `↗`** | Перейти в окно играющего приложения |
+| `←` / `→` | Seek −5 / +5 seconds |
+| `Ctrl + ←` / `Ctrl + →` or `J` / `L` | Previous / next track |
+| `↑` / `↓` or mouse wheel | Volume ±5% |
+| `M` | Mute / unmute |
+| `S` | Toggle Shuffle |
+| `R` | Cycle Repeat (Off → List → Track) |
+| `Esc` | Close flyout |
+| **Click cover art or `↗` button** | Focus the playing application window |
 
 ---
 
-## Требования
+## Requirements
 
-- **Windows 10 (19041+)** или **Windows 11** (x64)
-- Для лёгкой версии — [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)  
-  *(или соберите standalone-версию с флагом `-SelfContained`, которой не требуется установленный .NET)*
+- **Windows 10 (19041+)** or **Windows 11** (x64)
+- For the lightweight build — [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/en-us/download/dotnet/8.0)  
+  *(or build the standalone version with `-SelfContained`, which requires no .NET installation)*
 
 ---
 
-## Сборка из исходников
+## Building from Source
 
-Требуется [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) (или новее).
+Requires [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) (or newer).
 
-### Быстрая сборка через скрипт (рекомендуется)
+### Quick Build via Script (Recommended)
 ```powershell
-# Лёгкий одиночный exe (требует .NET 8 Desktop Runtime)
+# Lightweight single-file exe (requires .NET 8 Desktop Runtime)
 .\build.ps1
 
-# Полностью автономный exe (работает без установленного .NET)
+# Fully standalone exe (runs without .NET installed)
 .\build.ps1 -SelfContained
 ```
-Готовый файл появится прямо в корне проекта: `MicroBeat.exe`.
+The built executable will appear directly in the project root: `MicroBeat.exe` (or `MicroBeat-standalone.exe` when using `-SelfContained`).
 
-### Напрямую через dotnet CLI
+### Directly via dotnet CLI
 ```powershell
 dotnet publish -c Release
 ```
-Результат: `MicroBeat.exe` в корневой папке проекта.
+Output: `MicroBeat.exe` in the project root folder.
 
 ---
 
-## Настройки
+## Settings
 
-Все настройки сохраняются автоматически в:
+All settings are saved automatically to:
 ```text
 %AppData%\MicroBeat\settings.json
 ```
 
 ---
 
-## Структура проекта
+## Project Structure
 
 ```text
-├── Program.cs              # Точка входа и single-instance mutex
-├── PlayerBar.cs            # Виджет на панели задач, OSD громкости, трей
-├── FlyoutForm.cs           # Всплывающее окно (обложка, спектр, сессии, управление)
-├── FluentMenu.cs           # Кастомный рендерер Fluent-меню Windows 11
-├── MediaController.cs      # Windows SMTC, мульти-сессии, shuffle/repeat, фокус окна
-├── VolumeController.cs     # Core Audio (WASAPI) громкость приложения и Mute
-├── AudioVisualizer.cs      # FFT-анализатор спектра в реальном времени
-├── ThemeAndGraphics.cs     # Темы, извлечение яркого акцента, тени, векторная иконка трея
-├── NativeMethods.cs        # WinAPI и DWM-атрибуты Windows 11
-├── Settings.cs             # Сериализация настроек в JSON
-├── TaskbarPlayer.csproj    # Конфигурация .NET 8 проекта (собирает MicroBeat.exe)
-└── build.ps1               # Скрипт сборки релизного exe
+├── Program.cs              # Entry point and single-instance mutex
+├── PlayerBar.cs            # Taskbar widget, inline volume OSD, system tray
+├── FlyoutForm.cs           # Flyout window (cover art, spectrum visualizer, sessions, controls)
+├── FluentMenu.cs           # Custom Windows 11 Fluent context menu renderer
+├── MediaController.cs      # Windows SMTC, multi-sessions, shuffle/repeat, window focus
+├── VolumeController.cs     # Core Audio (WASAPI) per-app volume and Mute
+├── AudioVisualizer.cs      # Real-time FFT spectrum analyzer
+├── ThemeAndGraphics.cs     # Themes, vibrant accent extraction, shadows, vector tray icon
+├── NativeMethods.cs        # WinAPI and Windows 11 DWM attributes
+├── Settings.cs             # JSON settings serialization
+├── TaskbarPlayer.csproj    # .NET 8 project configuration (builds MicroBeat.exe)
+└── build.ps1               # Release executable build script
 ```
 
 ---
 
-## Лицензия
+## License
 
-Проект распространяется под лицензией [MIT](LICENSE).
+This project is licensed under the [MIT](LICENSE) License.
