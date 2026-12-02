@@ -1,0 +1,27 @@
+# .NET build artifacts
+bin/
+obj/
+dist/
+publish/
+Release/
+*.nupkg
+*.snupkg
+*.pdb
+*.exe
+!MicroBeat.exe
+*.dll
+
+# IDE & Editors
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+*.DotSettings.user
+
+# Logs & OS files
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
