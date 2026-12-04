@@ -10,6 +10,9 @@ sealed class FlyoutForm : Form
     MediaController Media => _bar.Media;
 
     bool _closing, _wasActive;
+    bool _lastLight;
+    bool _backdropActive;
+    bool _layoutDirty = true;
 
     // Open / close slide + fade animation
     readonly System.Windows.Forms.Timer _anim = new() { Interval = 15 };
@@ -19,21 +22,31 @@ sealed class FlyoutForm : Form
     double _fromOpacity;
     const int OpenMs = 210, CloseMs = 140;
 
-    // Periodic timer (focus guard, volume sync, progress)
+    // Periodic timer (focus guard, background volume sync, progress)
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
+    int _volPollTick;
 
     // Visualizer & marquee timer (~30 FPS only when needed)
     readonly System.Windows.Forms.Timer _fxTimer = new() { Interval = 33 };
     readonly AudioVisualizer _viz = new();
     readonly float[] _vizBands = new float[AudioVisualizer.BandCount];
+    readonly float[] _vizPeaks = new float[AudioVisualizer.BandCount];
+    bool _vizHadEnergy;
     float _titleMarquee;
     int _titleMarqueePause = 35;
+    string _cachedTitle = "";
+    int _cachedTitleWidth;
 
-    // Volume
-    VolumeController? _vol;
+    // Volume (all WASAPI COM calls run off the UI thread)
+    volatile VolumeController? _vol;
     string? _volAumid;
+    int _volGen;
     float _volValue;
     bool _dragVol;
+    volatile bool _volPollBusy;
+    readonly object _volWriteLock = new();
+    float? _pendingVolSet;
+    volatile bool _volWriteBusy;
 
     // Seeking & hover
     bool _seeking;
@@ -46,9 +59,9 @@ sealed class FlyoutForm : Form
     int _hoverSessionIdx = -1;
 
     // Layout rects
-    Rectangle _cover, _title, _artist, _prog, _progHit, _times;
-    Rectangle _shuffle, _prev, _play, _next, _repeat;
-    Rectangle _volIcon, _volSlider, _volHit, _volText, _volTarget;
+    Rectangle _headerRect, _cover, _coverShadowRect, _title, _artist, _prog, _progHit, _times;
+    Rectangle _shuffle, _prev, _play, _next, _repeat, _transportRect;
+    Rectangle _volIcon, _volSlider, _volHit, _volText, _volTarget, _volSectionRect;
     Rectangle _openAppBtn;
     readonly List<(Rectangle Rect, SessionSummary Session)> _sessionPills = new();
 
@@ -61,6 +74,7 @@ sealed class FlyoutForm : Form
     public FlyoutForm(PlayerBar bar)
     {
         _bar = bar;
+        _lastLight = bar.Light;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -98,24 +112,63 @@ sealed class FlyoutForm : Form
         base.OnHandleCreated(e);
         NativeMethods.ApplyWindowCorners(Handle, hideBorder: false);
         NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+        ApplyBackdrop();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        _layoutDirty = true;
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (_backdropActive)
+        {
+            e.Graphics.Clear(Color.Transparent);
+            return;
+        }
+        base.OnPaintBackground(e);
+    }
+
+    void ApplyBackdrop()
+    {
+        if (!IsHandleCreated) return;
+        _backdropActive = NativeMethods.ApplySystemBackdrop(Handle, _bar.Settings.Backdrop, _bar.Light);
+        BackColor = _backdropActive ? Color.Black : _bar.Bg;
     }
 
     public void ShowAbove()
     {
         int w = P(332), h = P(572), gap = P(10);
-        var wa = Screen.FromRectangle(_bar.Bounds).WorkingArea;
+        var screen = Screen.FromRectangle(_bar.Bounds);
+        var wa = screen.WorkingArea;
         int x = Math.Clamp(_bar.Left, wa.Left + gap, Math.Max(wa.Left + gap, wa.Right - w - gap));
-        int y = Math.Max(wa.Top + gap, wa.Bottom - h - gap);
-        _targetY = y;
-        _slide = P(16);
-        Opacity = 0;
-        Bounds = new Rectangle(x, y + _slide, w, h);
 
-        EnsureVolume(force: true);
-        _bar.ThemeOrAccentChanged += OnThemeOrState;
+        bool taskbarAtTop = _bar.Top < screen.Bounds.Top + screen.Bounds.Height / 2;
+        int y = taskbarAtTop
+            ? Math.Clamp(_bar.Bottom + gap, wa.Top + gap, Math.Max(wa.Top + gap, wa.Bottom - h - gap))
+            : Math.Max(wa.Top + gap, Math.Min(wa.Bottom - h - gap, _bar.Top - h - gap));
+
+        _targetY = y;
+        _slide = taskbarAtTop ? -P(16) : P(16);
+        bool useLayeredFade = !NativeMethods.IsBackdropSupported || _bar.Settings.Backdrop == BackdropMode.Solid;
+        if (useLayeredFade) Opacity = 0;
+        Bounds = new Rectangle(x, y + _slide, w, h);
+        _layoutDirty = true;
+        EnsureLayout();
+
+        _bar.ThemeOrSettingChanged += OnThemeOrSetting;
+        _bar.AccentChanged += OnAccentChanged;
+        _bar.LanguageChanged += OnLanguageChanged;
+        _bar.AudioDeviceChanged += OnAudioDeviceChanged;
         Media.StateChanged += OnMediaState;
         Media.TimelineChanged += OnMediaTimeline;
         Media.SessionSwitched += OnSessionSwitched;
+        Media.SessionsListChanged += OnSessionsListChanged;
+
+        EnsureVolumeAsync(force: true);
+        Media.RefreshSessionsAsync();
 
         Show();
         Activate();
@@ -131,7 +184,7 @@ sealed class FlyoutForm : Form
     {
         _animOpening = opening;
         _fromOffset = Top - _targetY;
-        _fromOpacity = Opacity;
+        _fromOpacity = _backdropActive ? 1.0 : Opacity;
         _sw.Restart();
         _anim.Start();
     }
@@ -143,14 +196,19 @@ sealed class FlyoutForm : Form
         if (_animOpening)
         {
             double k = 1 - Math.Pow(1 - t, 3);
-            Opacity = _fromOpacity + (1 - _fromOpacity) * k;
+            if (!_backdropActive) Opacity = _fromOpacity + (1 - _fromOpacity) * k;
             Top = _targetY + (int)Math.Round(_fromOffset * (1 - k));
-            if (t >= 1) { _anim.Stop(); Opacity = 1; Top = _targetY; }
+            if (t >= 1)
+            {
+                _anim.Stop();
+                if (!_backdropActive) Opacity = 1;
+                Top = _targetY;
+            }
         }
         else
         {
             double k = t * t;
-            Opacity = _fromOpacity * (1 - k);
+            if (!_backdropActive) Opacity = _fromOpacity * (1 - k);
             Top = _targetY + (int)Math.Round(_fromOffset + (_slide * 0.6 - _fromOffset) * k);
             if (t >= 1) { _anim.Stop(); Close(); }
         }
@@ -186,10 +244,14 @@ sealed class FlyoutForm : Form
         _anim.Stop();
         _fxTimer.Stop();
         _viz.Stop();
-        _bar.ThemeOrAccentChanged -= OnThemeOrState;
+        _bar.ThemeOrSettingChanged -= OnThemeOrSetting;
+        _bar.AccentChanged -= OnAccentChanged;
+        _bar.LanguageChanged -= OnLanguageChanged;
+        _bar.AudioDeviceChanged -= OnAudioDeviceChanged;
         Media.StateChanged -= OnMediaState;
         Media.TimelineChanged -= OnMediaTimeline;
         Media.SessionSwitched -= OnSessionSwitched;
+        Media.SessionsListChanged -= OnSessionsListChanged;
     }
 
     // ---------- Keyboard Shortcuts ----------
@@ -247,22 +309,171 @@ sealed class FlyoutForm : Form
         }
     }
 
-    // ---------- State Updates ----------
-    void EnsureVolume(bool force = false)
+    // ---------- Non-blocking Volume Management ----------
+    void EnsureVolumeAsync(bool force = false)
     {
-        if (!force && _vol != null && string.Equals(_volAumid, Media.Aumid, StringComparison.OrdinalIgnoreCase))
+        string? targetAumid = Media.Aumid;
+        if (!force && _vol != null && string.Equals(_volAumid, targetAumid, StringComparison.OrdinalIgnoreCase))
             return;
-        _vol?.Dispose();
-        _vol = new VolumeController(Media.Aumid);
-        _volAumid = Media.Aumid;
-        _volValue = _vol.Get();
+
+        int gen = Interlocked.Increment(ref _volGen);
+        _volAumid = targetAumid;
+
+        _ = Task.Run(() =>
+        {
+            var created = new VolumeController(targetAumid);
+            float initial = created.Get();
+
+            if (IsDisposed || _closing || gen != Volatile.Read(ref _volGen))
+            {
+                created.Dispose();
+                return;
+            }
+
+            try
+            {
+                if (!IsHandleCreated) { created.Dispose(); return; }
+                BeginInvoke(() =>
+                {
+                    if (IsDisposed || _closing || gen != Volatile.Read(ref _volGen))
+                    {
+                        VolumeController.DisposeAsync(created);
+                        return;
+                    }
+                    var old = _vol;
+                    _vol = created;
+                    if (!_dragVol) _volValue = initial;
+                    VolumeController.DisposeAsync(old);
+                    Invalidate(_volSectionRect);
+                });
+            }
+            catch
+            {
+                created.Dispose();
+            }
+        });
     }
 
+    void PollVolumeAsync()
+    {
+        var vol = _vol;
+        if (vol == null || _dragVol || _volPollBusy || _volWriteBusy || _closing || IsDisposed) return;
+
+        _volPollBusy = true;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                float v = vol.Get();
+                if (!IsDisposed && !_closing && IsHandleCreated)
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (IsDisposed || _closing || _dragVol || _volWriteBusy || !ReferenceEquals(_vol, vol)) return;
+                        if (Math.Abs(v - _volValue) > 0.005f)
+                        {
+                            _volValue = v;
+                            Invalidate(_volSectionRect);
+                        }
+                    });
+                }
+            }
+            catch { }
+            finally
+            {
+                _volPollBusy = false;
+            }
+        });
+    }
+
+    void QueueVolumeSet(float value)
+    {
+        var vol = _vol;
+        if (vol == null) return;
+
+        bool startWorker = false;
+        lock (_volWriteLock)
+        {
+            _pendingVolSet = value;
+            if (!_volWriteBusy)
+            {
+                _volWriteBusy = true;
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+        {
+            _ = Task.Run(() =>
+            {
+                while (true)
+                {
+                    float target;
+                    lock (_volWriteLock)
+                    {
+                        if (_pendingVolSet == null || IsDisposed)
+                        {
+                            _volWriteBusy = false;
+                            return;
+                        }
+                        target = _pendingVolSet.Value;
+                        _pendingVolSet = null;
+                    }
+                    try { _vol?.Set(target); } catch { }
+                }
+            });
+        }
+    }
+
+    void AdjustVolume(float delta)
+    {
+        var vol = _vol;
+        if (vol == null) return;
+
+        float optimistic = (float)Math.Round(Math.Clamp(_volValue + delta, 0f, 1f) * 100f) / 100f;
+        _volValue = optimistic;
+        Invalidate(_volSectionRect);
+        QueueVolumeSet(optimistic);
+    }
+
+    void ToggleMute()
+    {
+        var vol = _vol;
+        if (vol == null) return;
+
+        _ = Task.Run(() =>
+        {
+            float next = vol.ToggleMute();
+            if (!IsDisposed && !_closing && IsHandleCreated)
+            {
+                try
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (IsDisposed || _closing || !ReferenceEquals(_vol, vol)) return;
+                        _volValue = next;
+                        Invalidate(_volSectionRect);
+                    });
+                }
+                catch { }
+            }
+        });
+    }
+
+    // ---------- State Updates ----------
     void OnSessionSwitched()
     {
         if (IsDisposed) return;
-        EnsureVolume(force: true);
+        _layoutDirty = true;
+        EnsureVolumeAsync(force: true);
         Invalidate();
+    }
+
+    void OnSessionsListChanged()
+    {
+        if (IsDisposed) return;
+        _layoutDirty = true;
+        Invalidate(_headerRect);
     }
 
     void OnMediaState()
@@ -270,7 +481,8 @@ sealed class FlyoutForm : Form
         if (IsDisposed) return;
         _titleMarquee = 0;
         _titleMarqueePause = 35;
-        EnsureVolume(force: false);
+        _layoutDirty = true;
+        EnsureVolumeAsync(force: false);
         SyncVisualizerState();
         Invalidate();
     }
@@ -281,12 +493,44 @@ sealed class FlyoutForm : Form
         Invalidate(Rectangle.Union(_progHit, _times));
     }
 
-    void OnThemeOrState()
+    void OnThemeOrSetting()
     {
         if (IsDisposed) return;
-        BackColor = _bar.Bg;
-        if (IsHandleCreated) NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+        if (IsHandleCreated)
+        {
+            if (_lastLight != _bar.Light)
+            {
+                _lastLight = _bar.Light;
+                NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+            }
+            ApplyBackdrop();
+        }
+        else
+        {
+            BackColor = _bar.Bg;
+        }
         SyncVisualizerState();
+        Invalidate();
+    }
+
+    void OnLanguageChanged()
+    {
+        if (IsDisposed) return;
+        _layoutDirty = true;
+        EnsureVolumeAsync(force: true);
+        Invalidate();
+    }
+
+    void OnAudioDeviceChanged()
+    {
+        if (IsDisposed || _closing) return;
+        EnsureVolumeAsync(force: true);
+        _viz.RestartIfRunning();
+    }
+
+    void OnAccentChanged()
+    {
+        if (IsDisposed) return;
         Invalidate();
     }
 
@@ -307,17 +551,9 @@ sealed class FlyoutForm : Form
             return;
         }
 
-        if (!_dragVol && _vol != null)
-        {
-            float v = _vol.Get();
-            if (Math.Abs(v - _volValue) > 0.005f)
-            {
-                _volValue = v;
-                Invalidate(_volIcon);
-                Invalidate(_volHit);
-                Invalidate(_volText);
-            }
-        }
+        _volPollTick = (_volPollTick + 1) & 1;
+        if (_volPollTick == 0)
+            PollVolumeAsync();
 
         if (Media.Playing && Media.Duration > TimeSpan.Zero && !_seeking)
             Invalidate(Rectangle.Union(_progHit, _times));
@@ -327,27 +563,37 @@ sealed class FlyoutForm : Form
     {
         if (IsDisposed || _closing) return;
 
-        // Spectrum visualizer update
+        // Spectrum visualizer update (only invalidates when bars or peaks are moving or fading to zero)
         if (_bar.Settings.ShowVisualizer)
         {
             bool hasEnergy = false;
-            _viz.Sample(_vizBands, Media.Playing);
+            _viz.Sample(_vizBands, _vizPeaks, Media.Playing);
             for (int i = 0; i < _vizBands.Length; i++)
-                if (_vizBands[i] > 0.008f) { hasEnergy = true; break; }
+                if (_vizBands[i] > 0.008f || _vizPeaks[i] > 0.008f) { hasEnergy = true; break; }
 
-            if (hasEnergy || Media.Playing)
+            if (hasEnergy || _vizHadEnergy)
             {
-                var vizBandRect = new Rectangle(_cover.X, _cover.Bottom - P(58), _cover.Width, P(58));
+                _vizHadEnergy = hasEnergy;
+                var vizBandRect = new Rectangle(_cover.X, _cover.Bottom - P(60), _cover.Width, P(60));
                 Invalidate(vizBandRect);
             }
         }
+        else if (_vizHadEnergy)
+        {
+            _vizHadEnergy = false;
+            Invalidate(_cover);
+        }
 
-        // Title marquee when title overflows
+        // Title marquee when title overflows (uses cached text width)
         if (_bar.Settings.EnableMarquee && _title.Width > 0)
         {
-            int textW = TextRenderer.MeasureText(Media.Title, _fTitle, new Size(int.MaxValue, int.MaxValue),
-                TextFormatFlags.NoPadding).Width;
-            int overflow = textW - _title.Width;
+            if (!string.Equals(_cachedTitle, Media.Title, StringComparison.Ordinal))
+            {
+                _cachedTitle = Media.Title;
+                _cachedTitleWidth = TextRenderer.MeasureText(_cachedTitle, _fTitle, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPadding).Width;
+            }
+            int overflow = _cachedTitleWidth - _title.Width;
             if (overflow > 4)
             {
                 if (_titleMarqueePause > 0) _titleMarqueePause--;
@@ -371,13 +617,24 @@ sealed class FlyoutForm : Form
     }
 
     // ---------- Layout ----------
+    void EnsureLayout()
+    {
+        if (_layoutDirty)
+        {
+            DoLayout();
+            _layoutDirty = false;
+        }
+        UpdateDynamicTrackRects();
+    }
+
     void DoLayout()
     {
         int pad = P(20), w = Width;
 
-        // Top header row: session pills / source app badge + open app button
+        // Top header row: cached session pills + open app button (zero WinRT IPC)
         int headerY = P(12);
         int headerH = P(24);
+        _headerRect = new Rectangle(0, headerY - P(2), w, headerH + P(4));
         _openAppBtn = new Rectangle(w - pad - P(24), headerY, P(24), headerH);
 
         _sessionPills.Clear();
@@ -398,6 +655,7 @@ sealed class FlyoutForm : Form
         int coverY = headerY + headerH + P(10);
         int coverSize = w - 2 * pad;
         _cover = new Rectangle(pad, coverY, coverSize, coverSize);
+        _coverShadowRect = Rectangle.Inflate(_cover, P(12), P(16));
 
         int y = _cover.Bottom + P(16);
         _title = new Rectangle(pad, y, w - 2 * pad, P(24));
@@ -405,8 +663,6 @@ sealed class FlyoutForm : Form
         _artist = new Rectangle(pad, y, w - 2 * pad, P(20));
         y += P(20) + P(14);
 
-        int progH = (_hoverProg || _seeking) ? P(6) : P(4);
-        _prog = new Rectangle(pad, y + (P(6) - progH) / 2, w - 2 * pad, progH);
         _progHit = new Rectangle(pad - P(4), y - P(8), w - 2 * pad + P(8), P(22));
         _times = new Rectangle(pad, y + P(10), w - 2 * pad, P(16));
         y = _times.Bottom + P(8);
@@ -419,17 +675,31 @@ sealed class FlyoutForm : Form
         _next = new Rectangle(_play.Right + P(14), cy - bs / 2, bs, bs);
         _shuffle = new Rectangle(_prev.Left - P(10) - ss, cy - ss / 2, ss, ss);
         _repeat = new Rectangle(_next.Right + P(10), cy - ss / 2, ss, ss);
+        _transportRect = new Rectangle(0, _play.Top - P(4), w, _play.Height + P(8));
 
         // Volume row
         y = cy + P(28) + P(12);
         int vh = P(28);
         _volIcon = new Rectangle(pad, y, vh, vh);
         _volText = new Rectangle(w - pad - P(38), y, P(38), vh);
+        _volTarget = new Rectangle(pad, y + vh - P(2), w - 2 * pad, P(15));
+        _volSectionRect = new Rectangle(0, y - P(6), w, vh + P(24));
+
+        UpdateDynamicTrackRects();
+    }
+
+    void UpdateDynamicTrackRects()
+    {
+        int pad = P(20), w = Width;
+        int progBaseY = _progHit.Y + P(8);
+        int progH = (_hoverProg || _seeking) ? P(6) : P(4);
+        _prog = new Rectangle(pad, progBaseY + (P(6) - progH) / 2, w - 2 * pad, progH);
+
+        int vh = _volIcon.Height;
         int sx = _volIcon.Right + P(8);
         int volTrackH = (_hoverVol || _dragVol) ? P(5) : P(4);
-        _volSlider = new Rectangle(sx, y + (vh - volTrackH) / 2, Math.Max(20, _volText.Left - P(8) - sx), volTrackH);
+        _volSlider = new Rectangle(sx, _volIcon.Y + (vh - volTrackH) / 2, Math.Max(20, _volText.Left - P(8) - sx), volTrackH);
         _volHit = Rectangle.Inflate(_volSlider, P(6), P(10));
-        _volTarget = new Rectangle(pad, y + vh - P(2), w - 2 * pad, P(15));
     }
 
     // ---------- Painting ----------
@@ -438,50 +708,64 @@ sealed class FlyoutForm : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        DoLayout();
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        EnsureLayout();
 
+        var clip = e.ClipRectangle;
         Color accent = _bar.Accent, fg = _bar.Fg, fg2 = _bar.Fg2;
         bool light = _bar.Light;
 
-        // Ambient cover color glow at top
+        // Ambient cover color glow at top (subtler when Mica/Acrylic backdrop is active)
         var glow = new Rectangle(0, 0, Width, P(340));
-        using (var lg = new LinearGradientBrush(glow, Color.FromArgb(light ? 65 : 88, accent), Color.FromArgb(0, accent), 90f))
+        if (clip.IntersectsWith(glow))
+        {
+            int glowAlpha = _backdropActive ? (light ? 44 : 62) : (light ? 65 : 88);
+            using var lg = new LinearGradientBrush(glow, Color.FromArgb(glowAlpha, accent), Color.FromArgb(0, accent), 90f);
             g.FillRectangle(lg, glow);
+        }
 
         // Header: Session pills + Open App button
-        DrawHeader(g, accent, fg, fg2, light);
+        if (clip.IntersectsWith(_headerRect))
+            DrawHeader(g, accent, fg, fg2, light);
 
         // Cover art + soft drop shadow + optional live spectrum overlay
-        int rad = P(14);
-        ThemeAndGraphics.DrawSoftShadow(g, _cover, rad, layers: 4, offsetY: P(4), light);
-        if (Media.Cover != null)
+        if (clip.IntersectsWith(_coverShadowRect))
         {
-            ThemeAndGraphics.FillBitmapRounded(g, Media.Cover, _cover, rad);
-        }
-        else
-        {
-            using var path = ThemeAndGraphics.RoundRect(_cover, rad);
-            using var br = new SolidBrush(Color.FromArgb(55, accent));
-            g.FillPath(br, path);
-            TextRenderer.DrawText(g, "\uE8D6", _fIconHuge, _cover, accent,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        }
+            int rad = P(14);
+            ThemeAndGraphics.DrawSoftShadow(g, _cover, rad, layers: 4, offsetY: P(4), light);
+            if (Media.Cover != null)
+            {
+                ThemeAndGraphics.FillBitmapRounded(g, Media.Cover, _cover, rad);
+            }
+            else
+            {
+                using var path = ThemeAndGraphics.RoundRect(_cover, rad);
+                using var br = new SolidBrush(Color.FromArgb(55, accent));
+                g.FillPath(br, path);
+                ThemeAndGraphics.DrawText(g, "\uE8D6", _fIconHuge, _cover, accent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
+            }
 
-        if (_bar.Settings.ShowVisualizer)
-            DrawVisualizerOverlay(g, _cover, rad, accent);
+            if (_bar.Settings.ShowVisualizer)
+                DrawVisualizerOverlay(g, _cover, rad, accent);
+        }
 
         // Title (with optional marquee) & Artist
-        DrawTitleAndArtist(g, fg, fg2);
+        if (clip.IntersectsWith(Rectangle.Union(_title, _artist)))
+            DrawTitleAndArtist(g, fg, fg2);
 
         // Seekbar + hover time preview + timestamps
-        DrawSeekBar(g, accent, fg, fg2, light);
+        var seekSection = new Rectangle(0, _progHit.Y - P(26), Width, _times.Bottom - (_progHit.Y - P(26)) + P(4));
+        if (clip.IntersectsWith(seekSection))
+            DrawSeekBar(g, accent, fg, fg2, light);
 
         // Transport controls
-        DrawTransport(g, accent, fg, fg2, light);
+        if (clip.IntersectsWith(_transportRect))
+            DrawTransport(g, accent, fg, fg2, light);
 
         // Volume controls + source label
-        DrawVolume(g, accent, fg, fg2, light);
+        if (clip.IntersectsWith(_volSectionRect))
+            DrawVolume(g, accent, fg, fg2, light);
 
         // Subtle crisp outer border
         using var bp = new Pen(_bar.BorderCol, 1f);
@@ -507,8 +791,8 @@ sealed class FlyoutForm : Form
             }
 
             string label = (s.IsPlaying ? "▶ " : "") + s.DisplayName;
-            TextRenderer.DrawText(g, label, _fTiny, rect, active ? fg : fg2,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            ThemeAndGraphics.DrawText(g, label, _fTiny, rect, active ? fg : fg2,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding, _backdropActive);
         }
 
         if (Media.HasSession)
@@ -518,8 +802,8 @@ sealed class FlyoutForm : Form
                 using var br = new SolidBrush(Color.FromArgb(light ? 26 : 36, fg));
                 g.FillEllipse(br, _openAppBtn);
             }
-            TextRenderer.DrawText(g, "\uE8A7", _fIcon, _openAppBtn, fg2,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            ThemeAndGraphics.DrawText(g, "\uE8A7", _fIcon, _openAppBtn, fg2,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
         }
     }
 
@@ -527,14 +811,14 @@ sealed class FlyoutForm : Form
     {
         bool any = false;
         for (int i = 0; i < _vizBands.Length; i++)
-            if (_vizBands[i] > 0.01f) { any = true; break; }
+            if (_vizBands[i] > 0.01f || _vizPeaks[i] > 0.01f) { any = true; break; }
         if (!any) return;
 
         var saved = g.Save();
         using var clipPath = ThemeAndGraphics.RoundRect(cover, radius);
         g.SetClip(clipPath);
 
-        int overlayH = P(56);
+        int overlayH = P(58);
         var scrim = new Rectangle(cover.X, cover.Bottom - overlayH, cover.Width, overlayH);
         using (var lg = new LinearGradientBrush(scrim, Color.FromArgb(0, 0, 0, 0), Color.FromArgb(150, 0, 0, 0), 90f))
             g.FillRectangle(lg, scrim);
@@ -548,15 +832,26 @@ sealed class FlyoutForm : Form
         int startX = cover.X + (cover.Width - totalW) / 2;
         int baseY = cover.Bottom - P(8);
         int maxH = P(38);
+        int capH = Math.Max(2, P(2));
 
         Color brightAccent = ThemeAndGraphics.Mix(accent, Color.White, 0.35);
+        using var br = new SolidBrush(Color.FromArgb(215, brightAccent));
+        using var peakBr = new SolidBrush(Color.FromArgb(230, Color.White));
         for (int i = 0; i < count; i++)
         {
+            int x = startX + i * (barW + gap);
             int h = Math.Max(P(3), (int)(maxH * _vizBands[i]));
-            var brRect = new Rectangle(startX + i * (barW + gap), baseY - h, barW, h);
+            var brRect = new Rectangle(x, baseY - h, barW, h);
             using var p = ThemeAndGraphics.RoundRect(brRect, barW / 2);
-            using var br = new SolidBrush(Color.FromArgb(215, brightAccent));
             g.FillPath(br, p);
+
+            if (_vizPeaks[i] > 0.04f)
+            {
+                int peakY = baseY - Math.Max(h + P(3), (int)(maxH * _vizPeaks[i]) + P(2));
+                var capRect = new Rectangle(x, peakY - capH, barW, capH);
+                using var cp = ThemeAndGraphics.RoundRect(capRect, capH / 2);
+                g.FillPath(peakBr, cp);
+            }
         }
 
         g.Restore(saved);
@@ -572,19 +867,19 @@ sealed class FlyoutForm : Form
             var saved = g.Save();
             g.SetClip(_title);
             var shifted = new Rectangle(_title.X - (int)_titleMarquee, _title.Y, _title.Width + (int)_titleMarquee + 300, _title.Height);
-            TextRenderer.DrawText(g, Media.Title, _fTitle, shifted, fg,
-                TextFormatFlags.NoPadding | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, shifted, fg,
+                TextFormatFlags.NoPadding | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine, _backdropActive);
             g.Restore(saved);
         }
         else
         {
-            TextRenderer.DrawText(g, Media.Title, _fTitle, _title, fg, tf);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, _title, fg, tf, _backdropActive);
         }
 
         string sub = string.IsNullOrEmpty(Media.AlbumTitle) || string.Equals(Media.AlbumTitle, Media.Title, StringComparison.OrdinalIgnoreCase)
             ? Media.Artist
             : string.IsNullOrEmpty(Media.Artist) ? Media.AlbumTitle : $"{Media.Artist} · {Media.AlbumTitle}";
-        TextRenderer.DrawText(g, sub, _fArtist, _artist, fg2, tf);
+        ThemeAndGraphics.DrawText(g, sub, _fArtist, _artist, fg2, tf, _backdropActive);
     }
 
     void DrawSeekBar(Graphics g, Color accent, Color fg, Color fg2, bool light)
@@ -610,10 +905,10 @@ sealed class FlyoutForm : Form
                 g.FillEllipse(kb, kx - kd / 2, _prog.Y + _prog.Height / 2 - kd / 2, kd, kd);
 
             var cur = TimeSpan.FromSeconds(Media.Duration.TotalSeconds * frac);
-            TextRenderer.DrawText(g, ThemeAndGraphics.FormatTime(cur), _fSmall, _times, fg2,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, ThemeAndGraphics.FormatTime(Media.Duration), _fSmall, _times, fg2,
-                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            ThemeAndGraphics.DrawText(g, ThemeAndGraphics.FormatTime(cur), _fSmall, _times, fg2,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
+            ThemeAndGraphics.DrawText(g, ThemeAndGraphics.FormatTime(Media.Duration), _fSmall, _times, fg2,
+                TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
 
             // Floating hover time preview pill
             if (_hoverProg && !_seeking)
@@ -627,8 +922,8 @@ sealed class FlyoutForm : Form
                 using var p = ThemeAndGraphics.RoundRect(pill, P(5));
                 using (var bg = new SolidBrush(light ? Color.FromArgb(235, 30, 30, 34) : Color.FromArgb(235, 245, 245, 248)))
                     g.FillPath(bg, p);
-                TextRenderer.DrawText(g, txt, _fTiny, pill, light ? Color.White : Color.FromArgb(20, 20, 22),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                ThemeAndGraphics.DrawText(g, txt, _fTiny, pill, light ? Color.White : Color.FromArgb(20, 20, 22),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
             }
         }
     }
@@ -648,7 +943,7 @@ sealed class FlyoutForm : Form
         var playFill = _hoverBtn == 2 ? ThemeAndGraphics.Mix(accent, light ? Color.Black : Color.White, 0.14) : accent;
         using (var br = new SolidBrush(playFill)) g.FillEllipse(br, _play);
         var glyph = playFill.GetBrightness() > 0.6f ? Color.FromArgb(24, 24, 24) : Color.White;
-        TextRenderer.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIconBig, _play, glyph, cf);
+        ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIconBig, _play, glyph, cf, _backdropActive);
 
         // Repeat
         string repGlyph = Media.RepeatMode == MediaPlaybackAutoRepeatMode.Track ? "\uE8ED" : "\uE8EE";
@@ -660,7 +955,7 @@ sealed class FlyoutForm : Form
     {
         if (_hoverBtn == id && enabled)
             using (var br = new SolidBrush(Color.FromArgb(light ? 26 : 36, fg))) g.FillEllipse(br, r);
-        TextRenderer.DrawText(g, glyph, _fIconBig, r, enabled ? fg : Color.FromArgb(90, fg2), cf);
+        ThemeAndGraphics.DrawText(g, glyph, _fIconBig, r, enabled ? fg : Color.FromArgb(90, fg2), cf, _backdropActive);
     }
 
     void DrawSecondaryToggleBtn(Graphics g, Rectangle r, int id, string glyph, bool enabled, bool active, Color accent, Color fg, Color fg2, bool light, TextFormatFlags cf)
@@ -668,7 +963,7 @@ sealed class FlyoutForm : Form
         if (_hoverBtn == id && enabled)
             using (var br = new SolidBrush(Color.FromArgb(light ? 26 : 36, fg))) g.FillEllipse(br, r);
         Color col = !enabled ? Color.FromArgb(70, fg2) : active ? accent : fg2;
-        TextRenderer.DrawText(g, glyph, _fIcon, r, col, cf);
+        ThemeAndGraphics.DrawText(g, glyph, _fIcon, r, col, cf, _backdropActive);
         if (active && enabled)
         {
             int dot = P(4);
@@ -684,7 +979,7 @@ sealed class FlyoutForm : Form
 
         if (_hoverBtn == 4)
             using (var br = new SolidBrush(Color.FromArgb(light ? 26 : 36, fg))) g.FillEllipse(br, _volIcon);
-        TextRenderer.DrawText(g, vi, _fIcon, _volIcon, _volValue <= 0.001f ? fg2 : fg, cf);
+        ThemeAndGraphics.DrawText(g, vi, _fIcon, _volIcon, _volValue <= 0.001f ? fg2 : fg, cf, _backdropActive);
 
         using (var track = ThemeAndGraphics.RoundRect(_volSlider, _volSlider.Height / 2))
         using (var br = new SolidBrush(Color.FromArgb(light ? 42 : 58, fg)))
@@ -702,12 +997,12 @@ sealed class FlyoutForm : Form
         using (var kb = new SolidBrush(fg))
             g.FillEllipse(kb, _volSlider.X + vw - vk / 2, _volSlider.Y + _volSlider.Height / 2 - vk / 2, vk, vk);
 
-        TextRenderer.DrawText(g, $"{(int)Math.Round(_volValue * 100)}%", _fSmall, _volText, fg2,
-            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        ThemeAndGraphics.DrawText(g, $"{(int)Math.Round(_volValue * 100)}%", _fSmall, _volText, fg2,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
 
-        string target = _vol != null ? $"Громкость: {_vol.TargetLabel}" : "";
-        TextRenderer.DrawText(g, target, _fTiny, _volTarget, Color.FromArgb(170, fg2),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        string target = _vol != null ? Strings.VolumeTarget(_vol.TargetLabel) : "";
+        ThemeAndGraphics.DrawText(g, target, _fTiny, _volTarget, Color.FromArgb(170, fg2),
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
     }
 
     // ---------- Mouse Interaction ----------
@@ -734,28 +1029,8 @@ sealed class FlyoutForm : Form
         float v = (float)Math.Clamp((x - _volSlider.X) / (double)Math.Max(1, _volSlider.Width), 0, 1);
         v = (float)Math.Round(v * 100f) / 100f;
         _volValue = v;
-        _vol?.Set(v);
-        Invalidate(_volHit);
-        Invalidate(_volIcon);
-        Invalidate(_volText);
-    }
-
-    void AdjustVolume(float delta)
-    {
-        if (_vol == null) return;
-        _volValue = _vol.Adjust(delta);
-        Invalidate(_volHit);
-        Invalidate(_volIcon);
-        Invalidate(_volText);
-    }
-
-    void ToggleMute()
-    {
-        if (_vol == null) return;
-        _volValue = _vol.ToggleMute();
-        Invalidate(_volHit);
-        Invalidate(_volIcon);
-        Invalidate(_volText);
+        QueueVolumeSet(v);
+        Invalidate(_volSectionRect);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -847,7 +1122,7 @@ sealed class FlyoutForm : Form
         if (_dragVol)
         {
             _dragVol = false;
-            Invalidate();
+            Invalidate(_volSectionRect);
             return;
         }
 
@@ -889,11 +1164,13 @@ sealed class FlyoutForm : Form
     {
         if (disposing)
         {
+            Interlocked.Increment(ref _volGen);
             _timer.Stop(); _timer.Dispose();
             _anim.Stop(); _anim.Dispose();
             _fxTimer.Stop(); _fxTimer.Dispose();
             _viz.Dispose();
-            _vol?.Dispose(); _vol = null;
+            VolumeController.DisposeAsync(_vol);
+            _vol = null;
             _fTitle.Dispose();
             _fArtist.Dispose();
             _fSmall.Dispose();

@@ -12,16 +12,22 @@ sealed class MediaController : IDisposable
     readonly Control _sync;
     GlobalSystemMediaTransportControlsSessionManager? _mgr;
     GlobalSystemMediaTransportControlsSession? _session;
-    string? _pinnedAumid;
+    volatile string? _pinnedAumid;
     int _propsSeq;
-    bool _disposed;
+    int _attachSeq;
+    int _sessionsSeq;
+    volatile bool _disposed;
+
+    volatile IReadOnlyList<SessionSummary> _cachedSessions = Array.Empty<SessionSummary>();
+    bool _titleIsUntitled;
 
     public bool HasSession => _session != null;
-    public string Title { get; private set; } = "Ничего не играет";
+    public string Title { get; private set; } = Strings.NothingPlaying;
     public string Artist { get; private set; } = "";
     public string AlbumTitle { get; private set; } = "";
     public bool Playing { get; private set; }
     public Bitmap? Cover { get; private set; }
+    public Bitmap? CoverSmall { get; private set; }
     public Color? CoverAccent { get; private set; }
     public TimeSpan Duration { get; private set; }
     public string? Aumid => _session?.SourceAppUserModelId;
@@ -41,6 +47,7 @@ sealed class MediaController : IDisposable
     public event Action? StateChanged;
     public event Action? TimelineChanged;
     public event Action? SessionSwitched;
+    public event Action? SessionsListChanged;
 
     public MediaController(Control uiSyncControl)
     {
@@ -51,82 +58,127 @@ sealed class MediaController : IDisposable
     {
         try
         {
-            _mgr = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            var mgr = await Task.Run(async () => await GlobalSystemMediaTransportControlsSessionManager.RequestAsync()).ConfigureAwait(false);
             if (_disposed) return;
+            _mgr = mgr;
             _mgr.CurrentSessionChanged += OnSessionsChanged;
             _mgr.SessionsChanged += OnSessionsChanged;
-            SafeUiInvoke(() => Attach(preferSystemCurrent: true));
+            AttachAsync(preferSystemCurrent: true);
         }
         catch { }
     }
 
     void OnSessionsChanged(object? sender, object? args)
     {
-        SafeUiInvoke(() => Attach(preferSystemCurrent: _pinnedAumid == null));
+        if (_disposed) return;
+        AttachAsync(preferSystemCurrent: _pinnedAumid == null);
     }
 
-    public IReadOnlyList<SessionSummary> GetSessions()
+    /// <summary>
+    /// Returns the cached session list instantly with zero WinRT IPC on the UI thread.
+    /// </summary>
+    public IReadOnlyList<SessionSummary> GetSessions() => _cachedSessions;
+
+    public void RefreshSessionsAsync()
     {
-        var list = new List<SessionSummary>();
-        if (_mgr == null) return list;
-        try
+        if (_disposed || _mgr == null) return;
+        int seq = Interlocked.Increment(ref _sessionsSeq);
+        var mgr = _mgr;
+        var current = _session;
+
+        _ = Task.Run(() =>
         {
-            var sessions = _mgr.GetSessions();
-            for (int i = 0; i < sessions.Count; i++)
+            if (_disposed || seq != Volatile.Read(ref _sessionsSeq)) return;
+            var list = BuildSessionSummaries(mgr, current);
+            if (_disposed || seq != Volatile.Read(ref _sessionsSeq)) return;
+            SafeUiInvoke(() =>
             {
-                var s = sessions[i];
-                string aumid = s.SourceAppUserModelId ?? "";
-                bool playing = false;
-                try
+                if (_disposed || seq != Volatile.Read(ref _sessionsSeq)) return;
+                if (!SessionsEqual(_cachedSessions, list))
                 {
-                    playing = s.GetPlaybackInfo()?.PlaybackStatus ==
-                              GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                    _cachedSessions = list;
+                    SessionsListChanged?.Invoke();
                 }
-                catch { }
-                bool isCurrent = ReferenceEquals(s, _session) ||
-                                 (_session != null && string.Equals(aumid, _session.SourceAppUserModelId, StringComparison.OrdinalIgnoreCase));
-                list.Add(new SessionSummary(aumid, FormatAppName(aumid), playing, isCurrent));
-            }
-        }
-        catch { }
-        return list;
+            });
+        });
     }
 
     public void SelectSessionByAumid(string? aumid)
     {
         _pinnedAumid = aumid;
-        Attach(preferSystemCurrent: aumid == null);
+        AttachAsync(preferSystemCurrent: aumid == null);
     }
 
-    void Attach(bool preferSystemCurrent)
+    public void RefreshLanguage()
+    {
+        if (_session == null)
+        {
+            Title = Strings.NothingPlaying;
+            StateChanged?.Invoke();
+        }
+        else if (_titleIsUntitled)
+        {
+            Title = Strings.Untitled;
+            StateChanged?.Invoke();
+        }
+        RefreshSessionsAsync();
+    }
+
+    void AttachAsync(bool preferSystemCurrent)
     {
         if (_disposed || _mgr == null) return;
+        int seq = Interlocked.Increment(ref _attachSeq);
+        var mgr = _mgr;
+        string? pinned = _pinnedAumid;
 
-        GlobalSystemMediaTransportControlsSession? target = null;
-        try
+        _ = Task.Run(() =>
         {
-            var all = _mgr.GetSessions();
-            if (!preferSystemCurrent && !string.IsNullOrEmpty(_pinnedAumid))
-            {
-                foreach (var s in all)
-                {
-                    if (string.Equals(s.SourceAppUserModelId, _pinnedAumid, StringComparison.OrdinalIgnoreCase))
-                    {
-                        target = s;
-                        break;
-                    }
-                }
-                if (target == null) _pinnedAumid = null; // pinned app closed
-            }
-            target ??= _mgr.GetCurrentSession();
-            if (target == null && all.Count > 0) target = all[0];
-        }
-        catch { }
+            if (_disposed || seq != Volatile.Read(ref _attachSeq)) return;
 
+            GlobalSystemMediaTransportControlsSession? target = null;
+            bool clearPinned = false;
+            try
+            {
+                var all = mgr.GetSessions();
+                if (!preferSystemCurrent && !string.IsNullOrEmpty(pinned))
+                {
+                    foreach (var s in all)
+                    {
+                        if (string.Equals(s.SourceAppUserModelId, pinned, StringComparison.OrdinalIgnoreCase))
+                        {
+                            target = s;
+                            break;
+                        }
+                    }
+                    if (target == null) clearPinned = true;
+                }
+                target ??= mgr.GetCurrentSession();
+                if (target == null && all.Count > 0) target = all[0];
+            }
+            catch { }
+
+            var summaries = BuildSessionSummaries(mgr, target);
+
+            if (_disposed || seq != Volatile.Read(ref _attachSeq)) return;
+
+            SafeUiInvoke(() =>
+            {
+                if (_disposed || seq != Volatile.Read(ref _attachSeq)) return;
+                if (clearPinned && string.Equals(_pinnedAumid, pinned, StringComparison.OrdinalIgnoreCase))
+                    _pinnedAumid = null;
+
+                bool listChanged = !SessionsEqual(_cachedSessions, summaries);
+                _cachedSessions = summaries;
+                ApplyAttachedSession(target, listChanged);
+            });
+        });
+    }
+
+    void ApplyAttachedSession(GlobalSystemMediaTransportControlsSession? target, bool listChanged)
+    {
         if (ReferenceEquals(target, _session) && target != null)
         {
-            // Still notify in case session list changed
-            StateChanged?.Invoke();
+            if (listChanged) SessionsListChanged?.Invoke();
             return;
         }
 
@@ -136,7 +188,8 @@ sealed class MediaController : IDisposable
         if (_session == null)
         {
             Interlocked.Increment(ref _propsSeq);
-            Title = "Ничего не играет";
+            _titleIsUntitled = false;
+            Title = Strings.NothingPlaying;
             Artist = "";
             AlbumTitle = "";
             Playing = false;
@@ -146,8 +199,9 @@ sealed class MediaController : IDisposable
             CanRepeat = false;
             ShuffleActive = false;
             RepeatMode = MediaPlaybackAutoRepeatMode.None;
-            ReplaceCover(null, null);
+            ReplaceCover(null, null, null);
             SessionSwitched?.Invoke();
+            if (listChanged) SessionsListChanged?.Invoke();
             StateChanged?.Invoke();
             return;
         }
@@ -159,7 +213,45 @@ sealed class MediaController : IDisposable
         ReadPlaybackInfo(_session);
         ReadTimeline(_session);
         SessionSwitched?.Invoke();
+        if (listChanged) SessionsListChanged?.Invoke();
         OnProps(_session, null);
+    }
+
+    static List<SessionSummary> BuildSessionSummaries(
+        GlobalSystemMediaTransportControlsSessionManager mgr,
+        GlobalSystemMediaTransportControlsSession? current)
+    {
+        var list = new List<SessionSummary>();
+        try
+        {
+            string? curAumid = current?.SourceAppUserModelId;
+            var sessions = mgr.GetSessions();
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                string aumid = s.SourceAppUserModelId ?? "";
+                bool playing = false;
+                try
+                {
+                    playing = s.GetPlaybackInfo()?.PlaybackStatus ==
+                              GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                }
+                catch { }
+                bool isCurrent = ReferenceEquals(s, current) ||
+                                 (curAumid != null && string.Equals(aumid, curAumid, StringComparison.OrdinalIgnoreCase));
+                list.Add(new SessionSummary(aumid, FormatAppName(aumid), playing, isCurrent));
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    static bool SessionsEqual(IReadOnlyList<SessionSummary> a, IReadOnlyList<SessionSummary> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+            if (a[i] != b[i]) return false;
+        return true;
     }
 
     void DetachCurrent()
@@ -175,69 +267,95 @@ sealed class MediaController : IDisposable
         _session = null;
     }
 
-    async void OnProps(GlobalSystemMediaTransportControlsSession s, object? _)
+    void OnProps(GlobalSystemMediaTransportControlsSession s, object? _)
     {
         int seq = Interlocked.Increment(ref _propsSeq);
-        try
+        _ = Task.Run(async () =>
         {
-            var p = await s.TryGetMediaPropertiesAsync();
-            if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
-
-            Bitmap? bmp = null;
-            Color? col = null;
             try
             {
-                if (p.Thumbnail != null)
+                var p = await s.TryGetMediaPropertiesAsync();
+                if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
+
+                Bitmap? bmp = null;
+                Bitmap? bmpSmall = null;
+                Color? col = null;
+                try
                 {
-                    using var rs = await p.Thumbnail.OpenReadAsync();
-                    using var st = rs.AsStreamForRead();
-                    using var img = Image.FromStream(st);
-                    int side = Math.Min(img.Width, img.Height);
-                    const int N = 512;
-                    bmp = new Bitmap(N, N);
-                    using (var g = Graphics.FromImage(bmp))
+                    if (p.Thumbnail != null)
                     {
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                        g.DrawImage(img, new Rectangle(0, 0, N, N),
-                            (img.Width - side) / 2, (img.Height - side) / 2, side, side, GraphicsUnit.Pixel);
+                        using var rs = await p.Thumbnail.OpenReadAsync();
+                        using var st = rs.AsStreamForRead();
+                        using var ms = new MemoryStream();
+                        await st.CopyToAsync(ms);
+                        ms.Position = 0;
+                        using var img = Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+                        int side = Math.Min(img.Width, img.Height);
+                        int srcX = (img.Width - side) / 2;
+                        int srcY = (img.Height - side) / 2;
+
+                        const int BigSize = 512;
+                        bmp = new Bitmap(BigSize, BigSize);
+                        using (var g = Graphics.FromImage(bmp))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(img, new Rectangle(0, 0, BigSize, BigSize),
+                                srcX, srcY, side, side, GraphicsUnit.Pixel);
+                        }
+
+                        const int SmallSize = 64;
+                        bmpSmall = new Bitmap(SmallSize, SmallSize);
+                        using (var g = Graphics.FromImage(bmpSmall))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.DrawImage(bmp, new Rectangle(0, 0, SmallSize, SmallSize));
+                        }
+
+                        col = ThemeAndGraphics.ExtractVibrantColor(bmpSmall);
                     }
-                    col = ThemeAndGraphics.ExtractVibrantColor(bmp);
                 }
-            }
-            catch
-            {
-                bmp?.Dispose();
-                bmp = null;
-                col = null;
-            }
-
-            if (_disposed || seq != Volatile.Read(ref _propsSeq))
-            {
-                bmp?.Dispose();
-                return;
-            }
-
-            string title = string.IsNullOrWhiteSpace(p.Title) ? "Без названия" : p.Title.Trim();
-            string artist = !string.IsNullOrWhiteSpace(p.Artist) ? p.Artist.Trim() : (p.AlbumArtist?.Trim() ?? "");
-            string album = p.AlbumTitle?.Trim() ?? "";
-
-            SafeUiInvoke(() =>
-            {
-                if (_disposed || !ReferenceEquals(s, _session) || seq != Volatile.Read(ref _propsSeq))
+                catch
                 {
                     bmp?.Dispose();
+                    bmpSmall?.Dispose();
+                    bmp = null;
+                    bmpSmall = null;
+                    col = null;
+                }
+
+                if (_disposed || seq != Volatile.Read(ref _propsSeq))
+                {
+                    bmp?.Dispose();
+                    bmpSmall?.Dispose();
                     return;
                 }
-                Title = title;
-                Artist = artist;
-                AlbumTitle = album;
-                ReplaceCover(bmp, col);
-                ReadTimeline(s);
-                StateChanged?.Invoke();
-            });
-        }
-        catch { }
+
+                bool isUntitled = string.IsNullOrWhiteSpace(p.Title);
+                string title = isUntitled ? Strings.Untitled : p.Title.Trim();
+                string artist = !string.IsNullOrWhiteSpace(p.Artist) ? p.Artist.Trim() : (p.AlbumArtist?.Trim() ?? "");
+                string album = p.AlbumTitle?.Trim() ?? "";
+
+                SafeUiInvoke(() =>
+                {
+                    if (_disposed || !ReferenceEquals(s, _session) || seq != Volatile.Read(ref _propsSeq))
+                    {
+                        bmp?.Dispose();
+                        bmpSmall?.Dispose();
+                        return;
+                    }
+                    _titleIsUntitled = isUntitled;
+                    Title = title;
+                    Artist = artist;
+                    AlbumTitle = album;
+                    ReplaceCover(bmp, bmpSmall, col);
+                    ReadTimeline(s);
+                    StateChanged?.Invoke();
+                });
+            }
+            catch { }
+        });
     }
 
     void OnPlayback(GlobalSystemMediaTransportControlsSession s, object? _)
@@ -248,6 +366,7 @@ sealed class MediaController : IDisposable
             ReadPlaybackInfo(s);
             ReadTimeline(s);
             StateChanged?.Invoke();
+            RefreshSessionsAsync();
         });
     }
 
@@ -304,12 +423,15 @@ sealed class MediaController : IDisposable
         return p;
     }
 
-    void ReplaceCover(Bitmap? next, Color? accent)
+    void ReplaceCover(Bitmap? next, Bitmap? nextSmall, Color? accent)
     {
         var old = Cover;
+        var oldSmall = CoverSmall;
         Cover = next;
+        CoverSmall = nextSmall;
         CoverAccent = accent;
         old?.Dispose();
+        oldSmall?.Dispose();
     }
 
     public async Task PrevAsync()
@@ -391,32 +513,45 @@ sealed class MediaController : IDisposable
         await SeekAsync(f);
     }
 
-    public bool FocusSourceApp()
+    public void FocusSourceApp()
     {
         string key = NormalizeAumidKey(Aumid);
-        if (key.Length < 2) return false;
-        try
+        if (key.Length < 2) return;
+        _ = Task.Run(() =>
         {
-            foreach (var proc in Process.GetProcesses())
+            Process[]? procs = null;
+            try
             {
-                try
+                procs = Process.GetProcesses();
+                foreach (var proc in procs)
                 {
-                    if (proc.MainWindowHandle == IntPtr.Zero) continue;
-                    string name = proc.ProcessName.ToLowerInvariant();
-                    if (name.Contains(key) || key.Contains(name))
+                    try
                     {
-                        IntPtr h = proc.MainWindowHandle;
-                        if (NativeMethods.IsIconic(h)) NativeMethods.ShowWindow(h, NativeMethods.SW_RESTORE);
-                        NativeMethods.SetForegroundWindow(h);
-                        return true;
+                        if (proc.MainWindowHandle == IntPtr.Zero) continue;
+                        string name = proc.ProcessName.ToLowerInvariant();
+                        if (name.Contains(key) || key.Contains(name))
+                        {
+                            IntPtr h = proc.MainWindowHandle;
+                            if (NativeMethods.IsIconic(h)) NativeMethods.ShowWindow(h, NativeMethods.SW_RESTORE);
+                            NativeMethods.SetForegroundWindow(h);
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
                     }
                 }
-                catch { }
-                finally { proc.Dispose(); }
             }
-        }
-        catch { }
-        return false;
+        });
     }
 
     public static string NormalizeAumidKey(string? aumid)
@@ -431,7 +566,6 @@ sealed class MediaController : IDisposable
         int dot = k.LastIndexOf('.');
         if (dot >= 0 && dot < k.Length - 2)
         {
-            // e.g. "SpotifyAB.SpotifyMusic" -> "spotifymusic" or "spotify"
             string tail = k[(dot + 1)..];
             if (tail.Length >= 3) k = tail;
         }
@@ -443,8 +577,8 @@ sealed class MediaController : IDisposable
         if (string.IsNullOrWhiteSpace(aumid)) return "";
         string low = aumid.ToLowerInvariant();
         if (low.Contains("spotify")) return "Spotify";
-        if (low.Contains("yandex") && low.Contains("music")) return "Яндекс Музыка";
-        if (low.Contains("yandex")) return "Яндекс Браузер";
+        if (low.Contains("yandex") && low.Contains("music")) return Strings.YandexMusic;
+        if (low.Contains("yandex")) return Strings.YandexBrowser;
         if (low.Contains("chrome")) return "Chrome";
         if (low.Contains("msedge") || low.Contains("edge")) return "Edge";
         if (low.Contains("firefox")) return "Firefox";
@@ -461,7 +595,7 @@ sealed class MediaController : IDisposable
         if (low.Contains("vk")) return "VK";
 
         string key = NormalizeAumidKey(aumid);
-        if (string.IsNullOrEmpty(key)) return "Плеер";
+        if (string.IsNullOrEmpty(key)) return Strings.DefaultPlayerName;
         return char.ToUpperInvariant(key[0]) + key[1..];
     }
 
@@ -492,5 +626,7 @@ sealed class MediaController : IDisposable
         }
         Cover?.Dispose();
         Cover = null;
+        CoverSmall?.Dispose();
+        CoverSmall = null;
     }
 }

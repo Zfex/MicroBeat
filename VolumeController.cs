@@ -5,15 +5,18 @@ using NAudio.CoreAudioApi.Interfaces;
 namespace TaskbarPlayer;
 
 /// <summary>
-/// Controls per-application volume & mute via Windows Core Audio (WASAPI),
+/// Thread-safe per-application volume & mute controller via Windows Core Audio (WASAPI),
 /// falling back to system master volume when no matching audio session is found.
+/// Intended to be constructed, queried, updated, and disposed on background threads.
 /// </summary>
 sealed class VolumeController : IDisposable
 {
+    readonly object _lock = new();
     MMDevice? _dev;
     readonly List<AudioSessionControl> _ownedSessions = new();
     readonly List<SimpleAudioVolume> _vols = new();
     bool _master;
+    bool _disposed;
     float _preMute = 0.5f;
 
     public bool IsMaster => _master;
@@ -21,7 +24,8 @@ sealed class VolumeController : IDisposable
 
     public VolumeController(string? aumid)
     {
-        string targetLabel = "Система";
+        string targetLabel = Strings.SystemVolume;
+        var allEnumerated = new List<AudioSessionControl>();
         try
         {
             using var en = new MMDeviceEnumerator();
@@ -32,6 +36,7 @@ sealed class VolumeController : IDisposable
             string key = MediaController.NormalizeAumidKey(aumid);
 
             var matched = new List<AudioSessionControl>();
+            var pidNameCache = new Dictionary<uint, string>();
             AudioSessionControl? lastActive = null;
             string? lastActiveName = null;
             int activeCount = 0;
@@ -39,15 +44,10 @@ sealed class VolumeController : IDisposable
             for (int i = 0; i < sessions.Count; i++)
             {
                 var s = sessions[i];
+                allEnumerated.Add(s);
                 if (s.IsSystemSoundsSession) continue;
 
-                string name = "";
-                try
-                {
-                    using var proc = Process.GetProcessById((int)s.GetProcessID);
-                    name = proc.ProcessName.ToLowerInvariant();
-                }
-                catch { }
+                string name = ExtractSessionProcessName(s, pidNameCache);
 
                 if (key.Length >= 3 && name.Length >= 3 && (key.Contains(name) || name.Contains(key)))
                     matched.Add(s);
@@ -84,11 +84,73 @@ sealed class VolumeController : IDisposable
         {
             _master = true;
         }
+        finally
+        {
+            // Dispose all non-owned AudioSessionControl COM wrappers immediately to prevent handle leaks
+            foreach (var s in allEnumerated)
+            {
+                if (!_ownedSessions.Contains(s))
+                {
+                    try { s.Dispose(); } catch { }
+                }
+            }
+        }
 
-        TargetLabel = string.IsNullOrWhiteSpace(targetLabel) ? "Система" : targetLabel;
+        TargetLabel = string.IsNullOrWhiteSpace(targetLabel) ? Strings.SystemVolume : targetLabel;
+    }
+
+    static string ExtractSessionProcessName(AudioSessionControl session, Dictionary<uint, string> pidCache)
+    {
+        // Fast path: parse executable name from session identifier (avoids Process.GetProcessById kernel call)
+        try
+        {
+            string? id = session.GetSessionIdentifier;
+            if (!string.IsNullOrEmpty(id))
+            {
+                int exeIdx = id.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                if (exeIdx > 0)
+                {
+                    int slash = id.LastIndexOf('\\', exeIdx);
+                    int start = slash >= 0 ? slash + 1 : 0;
+                    if (exeIdx > start)
+                        return id[start..exeIdx].ToLowerInvariant();
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            uint pid = session.GetProcessID;
+            if (pid == 0) return "";
+            if (pidCache.TryGetValue(pid, out var cached)) return cached;
+
+            string name = "";
+            try
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                name = proc.ProcessName.ToLowerInvariant();
+            }
+            catch { }
+            pidCache[pid] = name;
+            return name;
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     public bool IsMuted()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return false;
+            return IsMutedCore();
+        }
+    }
+
+    bool IsMutedCore()
     {
         try
         {
@@ -104,19 +166,33 @@ sealed class VolumeController : IDisposable
 
     public float Get()
     {
+        lock (_lock)
+        {
+            if (_disposed) return 0f;
+            return GetCore();
+        }
+    }
+
+    float GetCore()
+    {
         try
         {
-            if (IsMuted()) return 0f;
-            if (_master || _vols.Count == 0)
-                return _dev?.AudioEndpointVolume.MasterVolumeLevelScalar ?? 0f;
-            float max = 0;
-            foreach (var v in _vols) max = Math.Max(max, v.Volume);
-            return max;
+            if (IsMutedCore()) return 0f;
+            return GetRawLevelCore();
         }
         catch { return 0f; }
     }
 
     public float GetRawLevel()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return 0f;
+            return GetRawLevelCore();
+        }
+    }
+
+    float GetRawLevelCore()
     {
         try
         {
@@ -130,6 +206,15 @@ sealed class VolumeController : IDisposable
     }
 
     public void Set(float value)
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            SetCore(value);
+        }
+    }
+
+    void SetCore(float value)
     {
         try
         {
@@ -158,43 +243,128 @@ sealed class VolumeController : IDisposable
 
     public float ToggleMute()
     {
-        try
+        lock (_lock)
         {
-            float current = Get();
-            if (current > 0.001f)
+            if (_disposed) return 0f;
+            try
             {
-                _preMute = current;
-                Set(0f);
-                return 0f;
+                float current = GetCore();
+                if (current > 0.001f)
+                {
+                    _preMute = current;
+                    SetCore(0f);
+                    return 0f;
+                }
+                else
+                {
+                    float raw = GetRawLevelCore();
+                    float restore = raw > 0.02f ? raw : Math.Max(0.10f, _preMute);
+                    SetCore(restore);
+                    return restore;
+                }
             }
-            else
-            {
-                float raw = GetRawLevel();
-                float restore = raw > 0.02f ? raw : Math.Max(0.10f, _preMute);
-                Set(restore);
-                return restore;
-            }
+            catch { return 0f; }
         }
-        catch { return 0f; }
     }
 
     public float Adjust(float delta)
     {
-        float cur = Get();
-        float next = (float)Math.Round(Math.Clamp(cur + delta, 0f, 1f) * 100f) / 100f;
-        Set(next);
-        return next;
+        lock (_lock)
+        {
+            if (_disposed) return 0f;
+            float cur = GetCore();
+            float next = (float)Math.Round(Math.Clamp(cur + delta, 0f, 1f) * 100f) / 100f;
+            SetCore(next);
+            return next;
+        }
+    }
+
+    public static void DisposeAsync(VolumeController? controller)
+    {
+        if (controller != null)
+            _ = Task.Run(controller.Dispose);
     }
 
     public void Dispose()
     {
-        _vols.Clear();
-        foreach (var s in _ownedSessions)
+        lock (_lock)
         {
-            try { s.Dispose(); } catch { }
+            if (_disposed) return;
+            _disposed = true;
+            _vols.Clear();
+            foreach (var s in _ownedSessions)
+            {
+                try { s.Dispose(); } catch { }
+            }
+            _ownedSessions.Clear();
+            try { _dev?.Dispose(); } catch { }
+            _dev = null;
         }
-        _ownedSessions.Clear();
-        try { _dev?.Dispose(); } catch { }
-        _dev = null;
+    }
+}
+
+/// <summary>
+/// Watches for default Windows multimedia playback device changes (e.g. plugging in headphones)
+/// so volume controls and the FFT visualizer rebind seamlessly without restarting.
+/// </summary>
+sealed class AudioDeviceMonitor : IMMNotificationClient, IDisposable
+{
+    readonly object _lock = new();
+    MMDeviceEnumerator? _enumerator;
+    volatile bool _disposed;
+
+    public event Action? DefaultRenderDeviceChanged;
+
+    public AudioDeviceMonitor()
+    {
+        _ = Task.Run(() =>
+        {
+            lock (_lock)
+            {
+                if (_disposed) return;
+                try
+                {
+                    var en = new MMDeviceEnumerator();
+                    en.RegisterEndpointNotificationCallback(this);
+                    _enumerator = en;
+                }
+                catch { }
+            }
+        });
+    }
+
+    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+    {
+        if (_disposed || flow != DataFlow.Render || role != Role.Multimedia) return;
+        // Per Core Audio rules, return immediately from callback and dispatch work asynchronously
+        _ = Task.Run(() =>
+        {
+            if (!_disposed) DefaultRenderDeviceChanged?.Invoke();
+        });
+    }
+
+    public void OnDeviceStateChanged(string deviceId, DeviceState newState) { }
+    public void OnDeviceAdded(string deviceId) { }
+    public void OnDeviceRemoved(string deviceId) { }
+    public void OnPropertyValueChanged(string deviceId, PropertyKey key) { }
+
+    public void Dispose()
+    {
+        MMDeviceEnumerator? en;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            en = _enumerator;
+            _enumerator = null;
+        }
+        if (en != null)
+        {
+            _ = Task.Run(() =>
+            {
+                try { en.UnregisterEndpointNotificationCallback(this); } catch { }
+                try { en.Dispose(); } catch { }
+            });
+        }
     }
 }

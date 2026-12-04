@@ -67,7 +67,6 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
         {
             menu.BackColor = Bg;
             menu.ForeColor = Fg;
-            if (menu.IsHandleCreated) ApplyDwm(menu);
         };
     }
 

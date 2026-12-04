@@ -10,8 +10,9 @@ sealed class PlayerBar : Form
     internal AppSettings Settings { get; }
     internal MediaController Media { get; }
 
-    // Theme state
+    // Theme & backdrop state
     bool _light;
+    bool _backdropActive;
     Color _bg, _fg, _fg2, _border;
     Color _accent, _targetAccent;
     bool _accentInit;
@@ -22,8 +23,12 @@ sealed class PlayerBar : Form
     internal Color Fg2 => _fg2;
     internal Color BorderCol => _border;
     internal bool Light => _light;
+    internal bool BackdropActive => _backdropActive;
 
-    internal event Action? ThemeOrAccentChanged;
+    internal event Action? ThemeOrSettingChanged;
+    internal event Action? AccentChanged;
+    internal event Action? LanguageChanged;
+    internal event Action? AudioDeviceChanged;
 
     // Fonts & UI helpers
     readonly Font _fTitle, _fArtist, _fSmall, _fIcon;
@@ -31,7 +36,13 @@ sealed class PlayerBar : Form
     readonly ToolTip _tip = new();
     readonly ContextMenuStrip _menu = new();
     readonly FluentMenuRenderer _menuRenderer;
+    readonly AudioDeviceMonitor _audioMonitor = new();
     Icon? _trayIcon;
+    string _lastTipText = "";
+    string _lastTrayText = "";
+
+    // Current target taskbar (supports primary & secondary monitors)
+    TaskbarInfo? _currentTaskbar;
 
     // Layout rects
     Rectangle _cRect, _prev, _play, _next, _text, _bar, _barHit;
@@ -45,14 +56,21 @@ sealed class PlayerBar : Form
     bool _draggingPos;
     int _dragStartScreenX, _dragStartOffsetX;
 
-    // Flyout coordination
+    // Flyout & Settings coordination
     FlyoutForm? _fly;
+    SettingsForm? _settingsForm;
+    readonly Form _menuHost;
     long _lastFlyClose;
     bool _openOnDown;
 
-    // Inline Volume OSD (on mouse wheel over bar)
+    // Inline Volume OSD (on mouse wheel over bar — all WASAPI calls run off UI thread)
+    readonly object _barVolLock = new();
     VolumeController? _barVol;
     string? _barVolAumid;
+    int _barVolGen;
+    float _pendingWheelDelta;
+    string? _pendingWheelAumid;
+    bool _barVolWorkerRunning;
     float _osdVol;
     string _osdLabel = "";
     long _osdUntilTick;
@@ -60,7 +78,10 @@ sealed class PlayerBar : Form
     // Marquee & animation
     float _marqueeOffset;
     int _marqueePauseTicks;
+    string _cachedTitle = "";
+    int _cachedTitleWidth;
     int _eqPhase;
+    int _eqTickSkip;
 
     // Timers
     readonly System.Windows.Forms.Timer _tickTimer = new() { Interval = 500 };
@@ -69,6 +90,7 @@ sealed class PlayerBar : Form
     public PlayerBar()
     {
         Settings = AppSettings.Load();
+        Strings.SetLanguage(Settings.Language);
         Media = new MediaController(this);
 
         FormBorderStyle = FormBorderStyle.None;
@@ -82,9 +104,19 @@ sealed class PlayerBar : Form
         _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Semibold", "Segoe UI" }, 8f);
         _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 10f);
         _menuRenderer = new FluentMenuRenderer(() => _light, () => _accent, () => DeviceDpi / 96f);
+        _menuHost = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None,
+            ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual,
+            Location = new Point(-32000, -32000),
+            Size = new Size(1, 1)
+        };
 
         ApplyTheme(immediateAccent: true);
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        _audioMonitor.DefaultRenderDeviceChanged += OnAudioDeviceChanged;
 
         BuildTrayAndMenu();
 
@@ -121,33 +153,103 @@ sealed class PlayerBar : Form
         base.OnHandleCreated(e);
         NativeMethods.ApplyWindowCorners(Handle, hideBorder: true);
         NativeMethods.ApplyDarkModeAttribute(Handle, !_light);
+        ApplyBackdrop();
     }
 
-    // ---------- Theme & Accent ----------
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        _cachedTitle = "";
+        UpdatePosition();
+        Invalidate();
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (_backdropActive)
+        {
+            e.Graphics.Clear(Color.Transparent);
+            return;
+        }
+        base.OnPaintBackground(e);
+    }
+
+    // ---------- Theme, Backdrop & Accent ----------
     void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
+        NativeMethods.InvalidateShellPrefsCache();
         if (IsDisposed || !IsHandleCreated) return;
         try
         {
             BeginInvoke(() =>
             {
+                if (IsDisposed) return;
                 ApplyTheme(immediateAccent: false);
                 Invalidate();
-                ThemeOrAccentChanged?.Invoke();
+                ThemeOrSettingChanged?.Invoke();
             });
         }
         catch { }
     }
 
+    void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        NativeMethods.InvalidateShellPrefsCache();
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                _currentTaskbar = null;
+                _cachedTitle = "";
+                UpdatePosition();
+                Invalidate();
+            });
+        }
+        catch { }
+    }
+
+    void OnAudioDeviceChanged()
+    {
+        DisposeBarVolume();
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                AudioDeviceChanged?.Invoke();
+            });
+        }
+        catch { }
+    }
+
+    internal void ApplyBackdrop()
+    {
+        if (!IsHandleCreated) return;
+        _backdropActive = NativeMethods.ApplySystemBackdrop(Handle, Settings.Backdrop, _light);
+        BackColor = _backdropActive ? Color.Black : _bg;
+    }
+
     internal void ApplyTheme(bool immediateAccent = false)
     {
+        bool prevLight = _light;
         _light = ThemeAndGraphics.IsLightTheme(Settings.Theme);
         _bg = _light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(36, 36, 38);
         _fg = _light ? Color.FromArgb(24, 24, 26) : Color.FromArgb(248, 248, 250);
         _fg2 = _light ? Color.FromArgb(98, 98, 104) : Color.FromArgb(170, 170, 176);
         _border = _light ? Color.FromArgb(28, 0, 0, 0) : Color.FromArgb(32, 255, 255, 255);
-        BackColor = _bg;
-        if (IsHandleCreated) NativeMethods.ApplyDarkModeAttribute(Handle, !_light);
+        if (IsHandleCreated)
+        {
+            if (prevLight != _light || immediateAccent)
+                NativeMethods.ApplyDarkModeAttribute(Handle, !_light);
+            ApplyBackdrop();
+        }
+        else
+        {
+            BackColor = _bg;
+        }
         UpdateTargetAccent(immediateAccent);
     }
 
@@ -199,14 +301,24 @@ sealed class PlayerBar : Form
             : $"{Media.Title} — {Media.Artist}";
         if (!string.IsNullOrEmpty(Media.FriendlyAppName))
             tipText += $" ({Media.FriendlyAppName})";
-        _tip.SetToolTip(this, tipText);
+
+        if (!string.Equals(tipText, _lastTipText, StringComparison.Ordinal))
+        {
+            _lastTipText = tipText;
+            _tip.SetToolTip(this, tipText);
+        }
+
         string trayTip = Media.HasSession ? $"MicroBeat — {tipText}" : "MicroBeat";
-        _tray.Text = trayTip.Length > 63 ? trayTip[..60] + "..." : trayTip;
+        if (trayTip.Length > 63) trayTip = trayTip[..60] + "...";
+        if (!string.Equals(trayTip, _lastTrayText, StringComparison.Ordinal))
+        {
+            _lastTrayText = trayTip;
+            _tray.Text = trayTip;
+        }
 
         UpdatePosition();
         EnsureAnimTimer();
         Invalidate();
-        ThemeOrAccentChanged?.Invoke();
     }
 
     void OnMediaTimelineChanged()
@@ -272,23 +384,31 @@ sealed class PlayerBar : Form
                     _accent.G + (int)Math.Round(dg * 0.22),
                     _accent.B + (int)Math.Round(db * 0.22));
             }
-            ThemeOrAccentChanged?.Invoke();
+            AccentChanged?.Invoke();
             dirty = true;
         }
 
-        // Mini playing indicator bars
+        // Mini playing indicator bars (~12.5 FPS is smooth while halving GDI+ repaints)
         if (Media.Playing && Visible)
         {
-            _eqPhase = (_eqPhase + 1) % 360;
-            Invalidate(_cRect);
+            _eqTickSkip = (_eqTickSkip + 1) & 1;
+            if (_eqTickSkip == 0)
+            {
+                _eqPhase = (_eqPhase + 2) % 360;
+                Invalidate(_cRect);
+            }
         }
 
-        // Hover marquee for overflowing title
+        // Hover marquee for overflowing title (cached title width)
         if (Settings.EnableMarquee && _hoverWidget && Visible && !_draggingPos)
         {
-            int textW = TextRenderer.MeasureText(Media.Title, _fTitle, new Size(int.MaxValue, int.MaxValue),
-                TextFormatFlags.NoPadding).Width;
-            int overflow = textW - _text.Width;
+            if (!string.Equals(_cachedTitle, Media.Title, StringComparison.Ordinal))
+            {
+                _cachedTitle = Media.Title;
+                _cachedTitleWidth = TextRenderer.MeasureText(_cachedTitle, _fTitle, new Size(int.MaxValue, int.MaxValue),
+                    TextFormatFlags.NoPadding).Width;
+            }
+            int overflow = _cachedTitleWidth - _text.Width;
             if (overflow > 4)
             {
                 if (_marqueePauseTicks > 0) _marqueePauseTicks--;
@@ -326,17 +446,34 @@ sealed class PlayerBar : Form
         EnsureAnimTimer();
     }
 
-    // ---------- Taskbar Positioning ----------
+    // ---------- Multi-monitor, Auto-hide & Win11 Centered Taskbar Positioning ----------
     internal void UpdatePosition()
     {
-        var tb = NativeMethods.FindWindow("Shell_TrayWnd", null);
-        if (tb == IntPtr.Zero || !NativeMethods.GetWindowRect(tb, out var r)) { HideAll(); return; }
+        // Never fight z-order or hide the bar while the user is interacting with the context menu
+        if (_menu.Visible) return;
 
+        var tbOpt = NativeMethods.FindTaskbarForMonitor(Settings.MonitorIndex, _currentTaskbar);
+        if (tbOpt == null) { _currentTaskbar = null; HideAll(); return; }
+
+        var tb = tbOpt.Value;
+        _currentTaskbar = tb;
+        var r = tb.Rect;
         int w = r.Width, h = r.Height;
+
+        bool autoHide = NativeMethods.IsTaskbarAutoHideEnabled(tb.IsPrimary ? tb.Hwnd : IntPtr.Zero);
+        int desiredTick = autoHide ? 250 : 500;
+        if (_tickTimer.Interval != desiredTick) _tickTimer.Interval = desiredTick;
+
+        bool collapsed = autoHide && NativeMethods.IsTaskbarCollapsed(r, tb.Screen);
         NativeMethods.SHQueryUserNotificationState(out int st);
         bool fullscreen = st == 2 || st == 3 || st == 4;
         bool hiddenByIdle = Settings.HideWhenIdle && !Media.HasSession;
-        if (h > w || fullscreen || hiddenByIdle) { HideAll(); return; }
+
+        if (h > w || fullscreen || hiddenByIdle || collapsed || !NativeMethods.IsWindowVisible(tb.Hwnd))
+        {
+            HideAll();
+            return;
+        }
 
         float s = DeviceDpi / 96f;
         int m = (int)(Settings.VerticalMargin * s);
@@ -346,30 +483,55 @@ sealed class PlayerBar : Form
         int x = Settings.PositionMode switch
         {
             BarPositionMode.Left => r.Left + (int)(12 * s),
-            BarPositionMode.LeftAfterStart => r.Left + (int)(64 * s),
-            BarPositionMode.RightBeforeTray => ComputeRightBeforeTrayX(tb, r, barW, s),
+            BarPositionMode.LeftAfterStart => ComputeSmartLeftX(tb, s),
+            BarPositionMode.RightBeforeTray => ComputeRightBeforeTrayX(tb, barW, s),
             BarPositionMode.Custom => r.Left + (int)(Settings.CustomOffsetX * s),
             _ => r.Left + (int)(12 * s)
         };
 
         x = Math.Clamp(x, r.Left + (int)(4 * s), Math.Max(r.Left + (int)(4 * s), r.Right - barW - (int)(4 * s)));
         var bounds = new Rectangle(x, r.Top + (h - barH) / 2, barW, barH);
-        if (Bounds != bounds) Bounds = bounds;
-        if (!Visible)
+        bool boundsChanged = Bounds != bounds;
+        if (boundsChanged) Bounds = bounds;
+
+        bool wasVisible = Visible;
+        if (!wasVisible)
         {
             Show();
             EnsureAnimTimer();
         }
-        NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
-            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        // Avoid redundant SetWindowPos broadcasts when already above the target taskbar
+        if (!wasVisible || boundsChanged || NativeMethods.IsWindowBehind(Handle, tb.Hwnd))
+        {
+            NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
     }
 
-    static int ComputeRightBeforeTrayX(IntPtr taskbarHwnd, NativeMethods.RECT tbRect, int barW, float s)
+    static int ComputeSmartLeftX(TaskbarInfo tb, float s)
     {
-        IntPtr tray = NativeMethods.FindWindowEx(taskbarHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
-        if (tray != IntPtr.Zero && NativeMethods.GetWindowRect(tray, out var tr) && tr.Left > tbRect.Left + barW)
+        if (NativeMethods.IsTaskbarCentered())
+        {
+            // On Win11 centered taskbar, primary left corner may host the Widgets pill (~156px wide)
+            if (tb.IsPrimary && NativeMethods.IsWidgetsButtonEnabled())
+                return tb.Rect.Left + (int)(168 * s);
+            return tb.Rect.Left + (int)(64 * s);
+        }
+        return tb.Rect.Left + (int)((tb.IsPrimary ? 64 : 56) * s);
+    }
+
+    static int ComputeRightBeforeTrayX(TaskbarInfo tb, int barW, float s)
+    {
+        IntPtr tray = NativeMethods.FindWindowEx(tb.Hwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+        if (tray == IntPtr.Zero)
+            tray = NativeMethods.FindWindowEx(tb.Hwnd, IntPtr.Zero, "ClockButton", null);
+
+        if (tray != IntPtr.Zero && NativeMethods.GetWindowRect(tray, out var tr) && tr.Left > tb.Rect.Left + barW)
             return tr.Left - barW - (int)(10 * s);
-        return tbRect.Right - barW - (int)(180 * s);
+
+        int fallbackMargin = tb.IsPrimary ? 180 : 96;
+        return tb.Rect.Right - barW - (int)(fallbackMargin * s);
     }
 
     void HideAll()
@@ -383,9 +545,14 @@ sealed class PlayerBar : Form
     void BuildTrayAndMenu()
     {
         _menuRenderer.StyleDropDown(_menu);
-        _menu.Opening += (_, _) => PopulateMenu();
+        _menu.Opening += (_, e) =>
+        {
+            PopulateMenu();
+            e.Cancel = false;
+        };
 
         _tray.Text = "MicroBeat";
+        _lastTrayText = "MicroBeat";
         _tray.ContextMenuStrip = _menu;
         _tray.MouseClick += (_, e) =>
         {
@@ -395,43 +562,58 @@ sealed class PlayerBar : Form
         _tray.Visible = true;
     }
 
+    static void DisposeMenuItems(ToolStripItemCollection items)
+    {
+        if (items.Count == 0) return;
+        var snapshot = new ToolStripItem[items.Count];
+        items.CopyTo(snapshot, 0);
+        items.Clear();
+        foreach (var it in snapshot)
+        {
+            if (it is ToolStripMenuItem mi && mi.HasDropDownItems)
+                DisposeMenuItems(mi.DropDownItems);
+            it.Dispose();
+        }
+    }
+
     void PopulateMenu()
     {
-        _menu.SuspendLayout();
-        _menu.Items.Clear();
+        Media.RefreshSessionsAsync();
+
+        DisposeMenuItems(_menu.Items);
 
         // Branded MicroBeat header with live playback subtitle
         string sub = Media.HasSession
             ? (string.IsNullOrEmpty(Media.Artist) ? Media.Title : $"{Media.Title} — {Media.Artist}")
-            : "v1.0 · Ожидание воспроизведения";
+            : Strings.WaitingForPlayback;
         _menu.Items.Add(_menuRenderer.CreateHeader("MicroBeat", sub));
         _menu.Items.Add(_menuRenderer.CreateSeparator());
 
         // Quick controls
         bool flyOpen = _fly is { IsDisposed: false };
         _menu.Items.Add(_menuRenderer.CreateItem(
-            flyOpen ? "Свернуть мини-плеер" : "Открыть мини-плеер",
+            flyOpen ? Strings.CollapseMiniPlayer : Strings.OpenMiniPlayer,
             iconGlyph: flyOpen ? "\uE73F" : "\uE740",
             onClick: ToggleFlyoutFromTray));
 
         if (Media.HasSession)
         {
             _menu.Items.Add(_menuRenderer.CreateItem(
-                Media.Playing ? "Пауза" : "Воспроизвести",
+                Media.Playing ? Strings.Pause : Strings.Play,
                 iconGlyph: Media.Playing ? "\uE769" : "\uE768",
                 onClick: () => _ = Media.TogglePlayPauseAsync()));
 
             _menu.Items.Add(_menuRenderer.CreateItem(
-                $"Перейти в {Media.FriendlyAppName}",
+                Strings.SwitchToApp(Media.FriendlyAppName),
                 iconGlyph: "\uE8A7",
                 onClick: () => Media.FocusSourceApp()));
         }
 
-        // Active media sessions switcher
+        // Active media sessions switcher (from cached snapshot — zero WinRT IPC on UI thread)
         var sessions = Media.GetSessions();
         if (sessions.Count > 0)
         {
-            var sessMenu = _menuRenderer.CreateSubMenu($"Источник звука ({sessions.Count})", "\uE7F6");
+            var sessMenu = _menuRenderer.CreateSubMenu(Strings.AudioSource(sessions.Count), "\uE7F6");
             foreach (var s in sessions)
             {
                 string label = (s.IsPlaying ? "▶  " : "⏸  ") + s.DisplayName;
@@ -445,7 +627,7 @@ sealed class PlayerBar : Form
             {
                 sessMenu.DropDownItems.Add(_menuRenderer.CreateSeparator());
                 sessMenu.DropDownItems.Add(_menuRenderer.CreateItem(
-                    "Автовыбор активного",
+                    Strings.AutoSelectActive,
                     iconGlyph: "\uE8AB",
                     onClick: () => Media.SelectSessionByAumid(null)));
             }
@@ -454,63 +636,15 @@ sealed class PlayerBar : Form
 
         _menu.Items.Add(_menuRenderer.CreateSeparator());
 
-        // Appearance & layout submenu (keeps root menu clean and uncluttered)
-        var lookMenu = _menuRenderer.CreateSubMenu("Внешний вид", "\uE790");
-
-        var posMenu = _menuRenderer.CreateSubMenu("Позиция на панели", "\uE759");
-        AddPosItem(posMenu, "Слева", BarPositionMode.Left);
-        AddPosItem(posMenu, "После кнопки «Пуск»", BarPositionMode.LeftAfterStart);
-        AddPosItem(posMenu, "Перед областью трея", BarPositionMode.RightBeforeTray);
-        AddPosItem(posMenu, "Своя (Ctrl + перетащить)", BarPositionMode.Custom);
-        lookMenu.DropDownItems.Add(posMenu);
-
-        var widthMenu = _menuRenderer.CreateSubMenu("Ширина виджета", "\uE76F");
-        AddWidthItem(widthMenu, "Компактная (280 px)", 280);
-        AddWidthItem(widthMenu, "Стандартная (360 px)", 360);
-        AddWidthItem(widthMenu, "Широкая (440 px)", 440);
-        lookMenu.DropDownItems.Add(widthMenu);
-
-        var themeMenu = _menuRenderer.CreateSubMenu("Тема оформления", "\uE771");
-        AddThemeItem(themeMenu, "Как в системе", ThemeOverride.System);
-        AddThemeItem(themeMenu, "Тёмная", ThemeOverride.Dark);
-        AddThemeItem(themeMenu, "Светлая", ThemeOverride.Light);
-        lookMenu.DropDownItems.Add(themeMenu);
-
-        lookMenu.DropDownItems.Add(_menuRenderer.CreateSeparator());
-
-        AddToggle(lookMenu.DropDownItems, "Акцент из обложки", Settings.DynamicAccent, v =>
-        {
-            Settings.DynamicAccent = v; Settings.Save();
-            UpdateTargetAccent(false); Invalidate(); ThemeOrAccentChanged?.Invoke();
-        });
-        AddToggle(lookMenu.DropDownItems, "Спектр-визуализатор", Settings.ShowVisualizer, v =>
-        {
-            Settings.ShowVisualizer = v; Settings.Save();
-            ThemeOrAccentChanged?.Invoke();
-        });
-        AddToggle(lookMenu.DropDownItems, "Бегущая строка", Settings.EnableMarquee, v =>
-        {
-            Settings.EnableMarquee = v; Settings.Save();
-        });
-        AddToggle(lookMenu.DropDownItems, "Скрывать при простое", Settings.HideWhenIdle, v =>
-        {
-            Settings.HideWhenIdle = v; Settings.Save();
-            UpdatePosition();
-        });
-
-        _menu.Items.Add(lookMenu);
-
-        bool auto = IsAutostart();
         _menu.Items.Add(_menuRenderer.CreateItem(
-            "Запускать с Windows",
-            iconGlyph: "\uE7E8",
-            isChecked: auto,
-            onClick: () => SetAutostart(!auto)));
+            Strings.AppearanceAndSettings,
+            iconGlyph: "\uE790",
+            onClick: OpenSettings));
 
         _menu.Items.Add(_menuRenderer.CreateSeparator());
 
         _menu.Items.Add(_menuRenderer.CreateItem(
-            "Выход",
+            Strings.Exit,
             iconGlyph: "\uE711",
             isDanger: true,
             onClick: () =>
@@ -520,76 +654,178 @@ sealed class PlayerBar : Form
             }));
 
         FluentMenuRenderer.NormalizeWidths(_menu.Items);
-        _menu.ResumeLayout(true);
     }
 
-    void AddPosItem(ToolStripMenuItem parent, string text, BarPositionMode mode)
+    internal void OpenSettings()
     {
-        parent.DropDownItems.Add(_menuRenderer.CreateItem(
-            text,
-            isChecked: Settings.PositionMode == mode,
-            onClick: () =>
-            {
-                Settings.PositionMode = mode;
-                Settings.Save();
-                UpdatePosition();
-            }));
-    }
-
-    void AddWidthItem(ToolStripMenuItem parent, string text, int width)
-    {
-        parent.DropDownItems.Add(_menuRenderer.CreateItem(
-            text,
-            isChecked: Settings.BarWidth == width,
-            onClick: () =>
-            {
-                Settings.BarWidth = width;
-                Settings.Save();
-                UpdatePosition();
-                Invalidate();
-            }));
-    }
-
-    void AddThemeItem(ToolStripMenuItem parent, string text, ThemeOverride theme)
-    {
-        parent.DropDownItems.Add(_menuRenderer.CreateItem(
-            text,
-            isChecked: Settings.Theme == theme,
-            onClick: () =>
-            {
-                Settings.Theme = theme;
-                Settings.Save();
-                ApplyTheme(immediateAccent: false);
-                Invalidate();
-                ThemeOrAccentChanged?.Invoke();
-            }));
-    }
-
-    void AddToggle(ToolStripItemCollection target, string text, bool current, Action<bool> onChanged)
-    {
-        target.Add(_menuRenderer.CreateItem(
-            text,
-            isChecked: current,
-            onClick: () => onChanged(!current)));
-    }
-
-    // ---------- Inline Bar Volume ----------
-    VolumeController EnsureBarVolume()
-    {
-        if (_barVol == null || !string.Equals(_barVolAumid, Media.Aumid, StringComparison.OrdinalIgnoreCase))
+        if (_settingsForm is { IsDisposed: false })
         {
-            _barVol?.Dispose();
-            _barVol = new VolumeController(Media.Aumid);
-            _barVolAumid = Media.Aumid;
+            if (_settingsForm.WindowState == FormWindowState.Minimized)
+                _settingsForm.WindowState = FormWindowState.Normal;
+            _settingsForm.Show();
+            _settingsForm.Activate();
+            NativeMethods.SetForegroundWindow(_settingsForm.Handle);
+            return;
         }
-        return _barVol;
+
+        var sf = new SettingsForm(this);
+        _settingsForm = sf;
+        sf.FormClosed += (_, _) =>
+        {
+            if (_settingsForm == sf) _settingsForm = null;
+        };
+        sf.Show();
+        sf.Activate();
+        NativeMethods.SetForegroundWindow(sf.Handle);
+    }
+
+    internal void ApplySettingsUpdate(
+        bool position = false,
+        bool theme = false,
+        bool backdrop = false,
+        bool accent = false,
+        bool language = false,
+        bool resetMonitor = false,
+        bool closeFlyout = false,
+        bool notifyFlyout = false)
+    {
+        Settings.Save();
+
+        if (resetMonitor) _currentTaskbar = null;
+        if (closeFlyout && _fly is { IsDisposed: false }) _fly.CloseSafe();
+        if (language)
+        {
+            Strings.SetLanguage(Settings.Language);
+            DisposeBarVolume();
+            Media.RefreshLanguage();
+        }
+        if (theme) ApplyTheme(immediateAccent: false);
+        else if (backdrop) ApplyBackdrop();
+        else if (accent) UpdateTargetAccent(immediate: false);
+
+        if (position) UpdatePosition();
+        Invalidate();
+
+        if (language) LanguageChanged?.Invoke();
+        if (notifyFlyout) ThemeOrSettingChanged?.Invoke();
+    }
+
+    void ShowContextMenuAt(Point screenPos)
+    {
+        // Use an activatable off-screen host window so submenus track focus cleanly (PlayerBar has WS_EX_NOACTIVATE)
+        _ = _menuHost.Handle;
+        NativeMethods.SetForegroundWindow(_menuHost.Handle);
+        _menu.Show(screenPos);
+    }
+
+    // ---------- Inline Bar Volume (non-blocking background worker) ----------
+    void QueueBarVolumeDelta(float delta)
+    {
+        string? targetAumid = Media.Aumid;
+        bool startWorker = false;
+        lock (_barVolLock)
+        {
+            _pendingWheelDelta += delta;
+            _pendingWheelAumid = targetAumid;
+            if (!_barVolWorkerRunning)
+            {
+                _barVolWorkerRunning = true;
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+            _ = Task.Run(DrainBarVolumeWorker);
+    }
+
+    void DrainBarVolumeWorker()
+    {
+        while (true)
+        {
+            float delta;
+            int gen;
+            VolumeController? currentVol;
+            string? currentAumid;
+            string? wantedAumid;
+
+            lock (_barVolLock)
+            {
+                if (IsDisposed || Math.Abs(_pendingWheelDelta) < 0.0001f)
+                {
+                    _barVolWorkerRunning = false;
+                    return;
+                }
+                delta = _pendingWheelDelta;
+                _pendingWheelDelta = 0f;
+                wantedAumid = _pendingWheelAumid;
+                gen = _barVolGen;
+                currentVol = _barVol;
+                currentAumid = _barVolAumid;
+            }
+
+            try
+            {
+                if (currentVol == null || !string.Equals(currentAumid, wantedAumid, StringComparison.OrdinalIgnoreCase))
+                {
+                    var created = new VolumeController(wantedAumid);
+                    VolumeController? oldToDispose = null;
+                    bool discard = false;
+
+                    lock (_barVolLock)
+                    {
+                        if (IsDisposed || gen != _barVolGen)
+                        {
+                            discard = true;
+                        }
+                        else
+                        {
+                            oldToDispose = _barVol;
+                            _barVol = created;
+                            _barVolAumid = wantedAumid;
+                            currentVol = created;
+                        }
+                    }
+
+                    oldToDispose?.Dispose();
+                    if (discard)
+                    {
+                        created.Dispose();
+                        continue;
+                    }
+                }
+
+                float nextVal = currentVol!.Adjust(delta);
+                string label = currentVol.TargetLabel;
+
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(() =>
+                    {
+                        if (IsDisposed) return;
+                        _osdVol = nextVal;
+                        _osdLabel = label;
+                        _osdUntilTick = Environment.TickCount64 + 1400;
+                        EnsureAnimTimer();
+                        Invalidate();
+                    });
+                }
+            }
+            catch { }
+        }
     }
 
     void DisposeBarVolume()
     {
-        _barVol?.Dispose();
-        _barVol = null;
-        _barVolAumid = null;
+        VolumeController? old;
+        lock (_barVolLock)
+        {
+            _barVolGen++;
+            _pendingWheelDelta = 0f;
+            old = _barVol;
+            _barVol = null;
+            _barVolAumid = null;
+        }
+        VolumeController.DisposeAsync(old);
     }
 
     // ---------- Mouse Interaction ----------
@@ -657,10 +893,7 @@ sealed class PlayerBar : Form
         base.OnMouseDown(e);
 
         if (e.Button == MouseButtons.Right)
-        {
-            _menu.Show(Cursor.Position);
             return;
-        }
 
         if (e.Button == MouseButtons.Middle)
         {
@@ -670,11 +903,10 @@ sealed class PlayerBar : Form
 
         if (e.Button != MouseButtons.Left) return;
 
-        // Ctrl + Drag to reposition horizontally along the taskbar
+        // Ctrl + Drag to reposition horizontally along the active monitor's taskbar
         if ((ModifierKeys & Keys.Control) == Keys.Control)
         {
-            var tb = NativeMethods.FindWindow("Shell_TrayWnd", null);
-            int tbLeft = (tb != IntPtr.Zero && NativeMethods.GetWindowRect(tb, out var r)) ? r.Left : 0;
+            int tbLeft = _currentTaskbar?.Rect.Left ?? 0;
             float s = DeviceDpi / 96f;
             _draggingPos = true;
             _dragStartScreenX = Cursor.Position.X;
@@ -698,6 +930,11 @@ sealed class PlayerBar : Form
     protected override async void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Right)
+        {
+            ShowContextMenuAt(Cursor.Position);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         Capture = false;
 
@@ -729,13 +966,8 @@ sealed class PlayerBar : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
-        var vol = EnsureBarVolume();
         float step = Settings.VolumeStepPercent / 100f;
-        _osdVol = vol.Adjust(e.Delta > 0 ? step : -step);
-        _osdLabel = vol.TargetLabel;
-        _osdUntilTick = Environment.TickCount64 + 1400;
-        EnsureAnimTimer();
-        Invalidate();
+        QueueBarVolumeDelta(e.Delta > 0 ? step : -step);
     }
 
     void ToggleFlyout()
@@ -800,71 +1032,80 @@ sealed class PlayerBar : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
         ComputeLayout();
         float s = DeviceDpi / 96f;
+        var clip = e.ClipRectangle;
 
-        // Subtle ambient accent tint on left side + crisp 1px border
+        // Subtle ambient accent tint on left side
         var tintRect = new Rectangle(0, 0, Math.Min(Width, (int)(160 * s)), Height);
-        using (var lg = new LinearGradientBrush(tintRect, Color.FromArgb(_light ? 26 : 36, _accent), Color.FromArgb(0, _accent), 0f))
+        if (clip.IntersectsWith(tintRect))
+        {
+            using var lg = new LinearGradientBrush(tintRect, Color.FromArgb(_light ? 26 : 36, _accent), Color.FromArgb(0, _accent), 0f);
             g.FillRectangle(lg, tintRect);
-
-        // Cover art
-        int cRad = (int)(6 * s);
-        if (Media.Cover != null)
-        {
-            ThemeAndGraphics.FillBitmapRounded(g, Media.Cover, _cRect, cRad);
-        }
-        else
-        {
-            using var path = ThemeAndGraphics.RoundRect(_cRect, cRad);
-            using var br = new SolidBrush(Color.FromArgb(65, _accent));
-            g.FillPath(br, path);
-            TextRenderer.DrawText(g, "\uE8D6", _fIcon, _cRect, _accent,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
 
-        // Animated mini equalizer badge on cover when playing
-        if (Media.Playing)
+        // Cover art + mini equalizer badge (uses pre-scaled 64x64 thumbnail for fast repaints)
+        if (clip.IntersectsWith(_cRect))
         {
-            DrawMiniEqBadge(g, _cRect, s);
+            int cRad = (int)(6 * s);
+            var coverBmp = Media.CoverSmall ?? Media.Cover;
+            if (coverBmp != null)
+            {
+                ThemeAndGraphics.FillBitmapRounded(g, coverBmp, _cRect, cRad);
+            }
+            else
+            {
+                using var path = ThemeAndGraphics.RoundRect(_cRect, cRad);
+                using var br = new SolidBrush(Color.FromArgb(65, _accent));
+                g.FillPath(br, path);
+                ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, _cRect, _accent,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
+            }
+
+            if (Media.Playing)
+                DrawMiniEqBadge(g, _cRect, s);
         }
 
         // Inline Volume OSD or Track Info
-        bool showOsd = _osdUntilTick > Environment.TickCount64;
-        if (showOsd)
+        if (clip.IntersectsWith(_text))
         {
-            DrawInlineVolumeOsd(g, s);
-        }
-        else
-        {
-            DrawTrackText(g, s);
+            bool showOsd = _osdUntilTick > Environment.TickCount64;
+            if (showOsd) DrawInlineVolumeOsd(g, s);
+            else DrawTrackText(g, s);
         }
 
         // Transport controls
-        var cf = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-        DrawRoundBtn(g, _prev, 1, "\uE892", cf, Media.CanSkipPrev);
-        DrawRoundBtn(g, _next, 3, "\uE893", cf, Media.CanSkipNext);
+        var buttonsBounds = Rectangle.Union(Rectangle.Union(_prev, _play), _next);
+        if (clip.IntersectsWith(buttonsBounds))
+        {
+            var cf = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+            DrawRoundBtn(g, _prev, 1, "\uE892", cf, Media.CanSkipPrev);
+            DrawRoundBtn(g, _next, 3, "\uE893", cf, Media.CanSkipNext);
 
-        var playFill = _hover == 2 ? ThemeAndGraphics.Mix(_accent, _light ? Color.Black : Color.White, 0.15) : _accent;
-        using (var br = new SolidBrush(playFill)) g.FillEllipse(br, _play);
-        var glyph = playFill.GetBrightness() > 0.6f ? Color.FromArgb(24, 24, 24) : Color.White;
-        TextRenderer.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, _play, glyph, cf);
+            var playFill = _hover == 2 ? ThemeAndGraphics.Mix(_accent, _light ? Color.Black : Color.White, 0.15) : _accent;
+            using (var br = new SolidBrush(playFill)) g.FillEllipse(br, _play);
+            var glyph = playFill.GetBrightness() > 0.6f ? Color.FromArgb(24, 24, 24) : Color.White;
+            ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, _play, glyph, cf, _backdropActive);
+        }
 
         // Progress bar
-        using (var track = ThemeAndGraphics.RoundRect(_bar, _bar.Height / 2))
-        using (var br = new SolidBrush(Color.FromArgb(_light ? 38 : 52, _fg)))
-            g.FillPath(br, track);
-
-        if (Media.Duration > TimeSpan.Zero)
+        if (clip.IntersectsWith(_barHit))
         {
-            double f = _seeking
-                ? _seekFrac
-                : Math.Clamp(Media.CurrentPosition().TotalSeconds / Media.Duration.TotalSeconds, 0, 1);
-            int fw = Math.Max(_bar.Height, (int)(_bar.Width * f));
-            using (var fill = ThemeAndGraphics.RoundRect(new Rectangle(_bar.X, _bar.Y, fw, _bar.Height), _bar.Height / 2))
-            using (var br = new SolidBrush(_accent))
-                g.FillPath(br, fill);
+            using (var track = ThemeAndGraphics.RoundRect(_bar, _bar.Height / 2))
+            using (var br = new SolidBrush(Color.FromArgb(_light ? 38 : 52, _fg)))
+                g.FillPath(br, track);
+
+            if (Media.Duration > TimeSpan.Zero)
+            {
+                double f = _seeking
+                    ? _seekFrac
+                    : Math.Clamp(Media.CurrentPosition().TotalSeconds / Media.Duration.TotalSeconds, 0, 1);
+                int fw = Math.Max(_bar.Height, (int)(_bar.Width * f));
+                using (var fill = ThemeAndGraphics.RoundRect(new Rectangle(_bar.X, _bar.Y, fw, _bar.Height), _bar.Height / 2))
+                using (var br = new SolidBrush(_accent))
+                    g.FillPath(br, fill);
+            }
         }
 
         // Subtle inner border
@@ -910,7 +1151,7 @@ sealed class PlayerBar : Form
         else
         {
             DrawTitleWithOptionalMarquee(g, new Rectangle(_text.X, ty, _text.Width, lh), tf);
-            TextRenderer.DrawText(g, Media.Artist, _fArtist, new Rectangle(_text.X, ty + lh, _text.Width, lh), _fg2, tf);
+            ThemeAndGraphics.DrawText(g, Media.Artist, _fArtist, new Rectangle(_text.X, ty + lh, _text.Width, lh), _fg2, tf, _backdropActive);
         }
     }
 
@@ -921,13 +1162,13 @@ sealed class PlayerBar : Form
             var saved = g.Save();
             g.SetClip(rect);
             var shifted = new Rectangle(rect.X - (int)_marqueeOffset, rect.Y, rect.Width + (int)_marqueeOffset + 200, rect.Height);
-            TextRenderer.DrawText(g, Media.Title, _fTitle, shifted, _fg,
-                TextFormatFlags.NoPadding | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, shifted, _fg,
+                TextFormatFlags.NoPadding | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine, _backdropActive);
             g.Restore(saved);
         }
         else
         {
-            TextRenderer.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags, _backdropActive);
         }
     }
 
@@ -939,13 +1180,13 @@ sealed class PlayerBar : Form
 
         var labelRect = new Rectangle(_text.X, top, _text.Width, lh);
         string text = $"{_osdLabel} · {(int)Math.Round(_osdVol * 100)}%";
-        TextRenderer.DrawText(g, text, _fSmall, labelRect, _fg,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        ThemeAndGraphics.DrawText(g, text, _fSmall, labelRect, _fg,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, _backdropActive);
 
         int iconW = (int)(16 * s);
         var iconRect = new Rectangle(_text.X, top + lh, iconW, lh);
-        TextRenderer.DrawText(g, icon, _fIcon, iconRect, _accent,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        ThemeAndGraphics.DrawText(g, icon, _fIcon, iconRect, _accent,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
 
         int trackH = Math.Max(4, (int)(4 * s));
         var trackRect = new Rectangle(iconRect.Right + (int)(4 * s), iconRect.Y + (lh - trackH) / 2,
@@ -968,11 +1209,11 @@ sealed class PlayerBar : Form
         if (_hover == id && enabled)
             using (var br = new SolidBrush(Color.FromArgb(_light ? 26 : 36, _fg))) g.FillEllipse(br, r);
         Color col = enabled ? _fg : Color.FromArgb(100, _fg2);
-        TextRenderer.DrawText(g, glyph, _fIcon, r, col, cf);
+        ThemeAndGraphics.DrawText(g, glyph, _fIcon, r, col, cf, _backdropActive);
     }
 
     // ---------- Autostart ----------
-    static bool IsAutostart()
+    internal static bool IsAutostart()
     {
         try
         {
@@ -982,7 +1223,7 @@ sealed class PlayerBar : Form
         catch { return false; }
     }
 
-    static void SetAutostart(bool on)
+    internal static void SetAutostart(bool on)
     {
         try
         {
@@ -1000,6 +1241,9 @@ sealed class PlayerBar : Form
         if (disposing)
         {
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            _audioMonitor.DefaultRenderDeviceChanged -= OnAudioDeviceChanged;
+            _audioMonitor.Dispose();
             Media.StateChanged -= OnMediaStateChanged;
             Media.TimelineChanged -= OnMediaTimelineChanged;
             Media.SessionSwitched -= OnSessionSwitched;
@@ -1007,9 +1251,12 @@ sealed class PlayerBar : Form
             _tickTimer.Stop(); _tickTimer.Dispose();
             _animTimer.Stop(); _animTimer.Dispose();
             if (_fly is { IsDisposed: false }) _fly.Close();
+            if (_settingsForm is { IsDisposed: false }) _settingsForm.Close();
+            _menuHost.Dispose();
             DisposeBarVolume();
             Media.Dispose();
 
+            DisposeMenuItems(_menu.Items);
             _tray.Visible = false;
             _tray.Dispose();
             _trayIcon?.Dispose();

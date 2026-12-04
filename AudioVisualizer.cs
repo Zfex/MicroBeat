@@ -4,25 +4,31 @@ namespace TaskbarPlayer;
 
 /// <summary>
 /// Lightweight real-time WASAPI loopback FFT spectrum analyzer.
-/// Runs only when started, uses zero per-frame allocations, and fails gracefully on any audio error.
+/// Starts, stops, and disposes WASAPI capture strictly on background threads so the UI thread never blocks.
 /// </summary>
 sealed class AudioVisualizer : IDisposable
 {
     public const int BandCount = 20;
     const int FftSize = 512;
 
+    readonly object _stateLock = new();
     WasapiLoopbackCapture? _capture;
+    int _generation;
+    volatile bool _wantRunning;
+    volatile bool _running;
+    volatile bool _disposed;
+
     readonly float[] _ring = new float[FftSize];
     int _ringPos;
-    readonly object _lock = new();
+    readonly object _ringLock = new();
 
     readonly double[] _re = new double[FftSize];
     readonly double[] _im = new double[FftSize];
     readonly double[] _window = new double[FftSize];
+    readonly int[] _binLo = new int[BandCount];
+    readonly int[] _binHi = new int[BandCount];
     readonly float[] _bands = new float[BandCount];
     readonly float[] _peaks = new float[BandCount];
-    bool _running;
-    bool _disposed;
 
     public bool IsRunning => _running;
 
@@ -30,47 +36,140 @@ sealed class AudioVisualizer : IDisposable
     {
         for (int i = 0; i < FftSize; i++)
             _window[i] = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (FftSize - 1)));
+
+        int half = FftSize / 2;
+        for (int b = 0; b < BandCount; b++)
+        {
+            double f0 = Math.Pow(half, (double)b / BandCount);
+            double f1 = Math.Pow(half, (double)(b + 1) / BandCount);
+            int lo = Math.Clamp((int)Math.Floor(f0), 1, half - 1);
+            int hi = Math.Clamp((int)Math.Ceiling(f1), lo + 1, half);
+            _binLo[b] = lo;
+            _binHi[b] = hi;
+        }
     }
 
     public void Start()
     {
-        if (_disposed || _running) return;
+        if (_disposed) return;
+
+        int gen;
+        lock (_stateLock)
+        {
+            if (_disposed || _wantRunning) return;
+            _wantRunning = true;
+            gen = ++_generation;
+        }
+
+        _ = Task.Run(() => StartWorker(gen));
+    }
+
+    /// <summary>
+    /// Restarts loopback capture on the new default playback device if currently running.
+    /// </summary>
+    public void RestartIfRunning()
+    {
+        if (_disposed) return;
+
+        WasapiLoopbackCapture? oldCap;
+        int gen;
+        lock (_stateLock)
+        {
+            if (_disposed || !_wantRunning) return;
+            _running = false;
+            oldCap = _capture;
+            _capture = null;
+            gen = ++_generation;
+        }
+
+        _ = Task.Run(() =>
+        {
+            if (oldCap != null) StopAndDisposeCapture(oldCap);
+            StartWorker(gen);
+        });
+    }
+
+    void StartWorker(int gen)
+    {
+        WasapiLoopbackCapture? cap = null;
         try
         {
-            var cap = new WasapiLoopbackCapture();
+            cap = new WasapiLoopbackCapture();
             cap.DataAvailable += OnDataAvailable;
-            cap.RecordingStopped += (_, _) => _running = false;
+            cap.RecordingStopped += (_, _) =>
+            {
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_capture, cap))
+                        _running = false;
+                }
+            };
+
+            lock (_stateLock)
+            {
+                if (_disposed || !_wantRunning || gen != _generation)
+                {
+                    StopAndDisposeCapture(cap);
+                    return;
+                }
+            }
+
             cap.StartRecording();
-            _capture = cap;
-            _running = true;
+
+            lock (_stateLock)
+            {
+                if (_disposed || !_wantRunning || gen != _generation)
+                {
+                    StopAndDisposeCapture(cap);
+                    return;
+                }
+                _capture = cap;
+                _running = true;
+            }
         }
         catch
         {
-            _running = false;
+            if (cap != null) StopAndDisposeCapture(cap);
+            lock (_stateLock)
+            {
+                if (gen == _generation)
+                {
+                    _wantRunning = false;
+                    _running = false;
+                }
+            }
         }
     }
 
     public void Stop()
     {
-        _running = false;
-        var cap = _capture;
-        _capture = null;
+        WasapiLoopbackCapture? cap;
+        lock (_stateLock)
+        {
+            _wantRunning = false;
+            _running = false;
+            _generation++;
+            cap = _capture;
+            _capture = null;
+        }
+
         if (cap != null)
         {
-            try
-            {
-                cap.DataAvailable -= OnDataAvailable;
-                cap.StopRecording();
-                cap.Dispose();
-            }
-            catch { }
+            _ = Task.Run(() => StopAndDisposeCapture(cap));
         }
+    }
+
+    void StopAndDisposeCapture(WasapiLoopbackCapture cap)
+    {
+        try { cap.DataAvailable -= OnDataAvailable; } catch { }
+        try { cap.StopRecording(); } catch { }
+        try { cap.Dispose(); } catch { }
     }
 
     void OnDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (e.BytesRecorded <= 0 || _capture == null) return;
-        var fmt = _capture.WaveFormat;
+        if (!_running || e.BytesRecorded <= 0 || sender is not WasapiLoopbackCapture cap) return;
+        var fmt = cap.WaveFormat;
         int channels = Math.Max(1, fmt.Channels);
         int bytesPerSample = fmt.BitsPerSample / 8;
         if (bytesPerSample != 4) return; // WASAPI loopback is IEEE float 32-bit
@@ -78,7 +177,7 @@ sealed class AudioVisualizer : IDisposable
         int frameBytes = channels * 4;
         int frames = e.BytesRecorded / frameBytes;
 
-        lock (_lock)
+        lock (_ringLock)
         {
             for (int f = 0; f < frames; f++)
             {
@@ -94,23 +193,28 @@ sealed class AudioVisualizer : IDisposable
     }
 
     /// <summary>
-    /// Updates and copies smoothed normalized spectrum levels (0..1) into target array.
+    /// Updates and copies smoothed normalized spectrum levels (0..1) and optional peak-hold levels.
     /// </summary>
-    public void Sample(float[] target, bool active)
+    public void Sample(float[] target, float[]? targetPeaks, bool active)
     {
         int n = Math.Min(target.Length, BandCount);
+        int pn = targetPeaks != null ? Math.Min(targetPeaks.Length, n) : 0;
+
         if (!active || !_running)
         {
             for (int i = 0; i < n; i++)
             {
                 _bands[i] *= 0.80f;
                 if (_bands[i] < 0.005f) _bands[i] = 0f;
+                _peaks[i] *= 0.88f;
+                if (_peaks[i] < 0.005f) _peaks[i] = 0f;
                 target[i] = _bands[i];
+                if (i < pn) targetPeaks![i] = _peaks[i];
             }
             return;
         }
 
-        lock (_lock)
+        lock (_ringLock)
         {
             int idx = _ringPos;
             for (int i = 0; i < FftSize; i++)
@@ -123,14 +227,10 @@ sealed class AudioVisualizer : IDisposable
 
         Fft(_re, _im);
 
-        // Map bins 1..FftSize/2 logarithmically across BandCount bands
-        int half = FftSize / 2;
         for (int b = 0; b < n; b++)
         {
-            double f0 = Math.Pow(half, (double)b / n);
-            double f1 = Math.Pow(half, (double)(b + 1) / n);
-            int lo = Math.Clamp((int)Math.Floor(f0), 1, half - 1);
-            int hi = Math.Clamp((int)Math.Ceiling(f1), lo + 1, half);
+            int lo = _binLo[b];
+            int hi = _binHi[b];
 
             double mag = 0;
             for (int k = lo; k < hi; k++)
@@ -151,6 +251,7 @@ sealed class AudioVisualizer : IDisposable
 
             _peaks[b] = Math.Max(_peaks[b] * 0.94f, _bands[b]);
             target[b] = _bands[b];
+            if (b < pn) targetPeaks![b] = _peaks[b];
         }
     }
 

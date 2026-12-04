@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using Microsoft.Win32;
 
 namespace TaskbarPlayer;
@@ -262,5 +263,43 @@ static class ThemeAndGraphics
     {
         if (t < TimeSpan.Zero) t = TimeSpan.Zero;
         return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
+    }
+
+    /// <summary>
+    /// Draws text using GDI+ AntiAliasGridFit when a DWM translucent backdrop (Mica/Acrylic) is active
+    /// so text preserves full alpha instead of punching transparent GDI holes, or native TextRenderer in Solid mode.
+    /// </summary>
+    public static void DrawText(Graphics g, string text, Font font, Rectangle rect, Color color, TextFormatFlags flags, bool alphaSafe)
+    {
+        if (string.IsNullOrEmpty(text) || rect.Width <= 0 || rect.Height <= 0) return;
+        if (!alphaSafe)
+        {
+            TextRenderer.DrawText(g, text, font, rect, color, flags);
+            return;
+        }
+
+        var prevHint = g.TextRenderingHint;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        using var br = new SolidBrush(color);
+        using var sf = new StringFormat(StringFormat.GenericTypographic)
+        {
+            FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
+        };
+
+        if ((flags & TextFormatFlags.HorizontalCenter) != 0) sf.Alignment = StringAlignment.Center;
+        else if ((flags & TextFormatFlags.Right) != 0) sf.Alignment = StringAlignment.Far;
+        else sf.Alignment = StringAlignment.Near;
+
+        if ((flags & TextFormatFlags.VerticalCenter) != 0) sf.LineAlignment = StringAlignment.Center;
+        else if ((flags & TextFormatFlags.Bottom) != 0) sf.LineAlignment = StringAlignment.Far;
+        else sf.LineAlignment = StringAlignment.Near;
+
+        if ((flags & TextFormatFlags.EndEllipsis) != 0)
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+        else if ((flags & TextFormatFlags.NoClipping) != 0)
+            sf.FormatFlags |= StringFormatFlags.NoClip;
+
+        g.DrawString(text, font, br, rect, sf);
+        g.TextRenderingHint = prevHint;
     }
 }
