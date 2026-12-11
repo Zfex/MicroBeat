@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using Microsoft.Win32;
 
 namespace TaskbarPlayer;
@@ -6,18 +8,24 @@ namespace TaskbarPlayer;
 sealed class PlayerBar : Form
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    internal const int HotkeyToggleFlyout = 1001;
+    internal const int HotkeyToggleLyrics = 1002;
+    internal const int HotkeyVolUp = 1003;
+    internal const int HotkeyVolDown = 1004;
 
     internal AppSettings Settings { get; }
     internal MediaController Media { get; }
+    internal FluentMenuRenderer MenuRenderer => _menuRenderer;
 
     // Theme & backdrop state
     bool _light;
     bool _backdropActive;
     Color _bg, _fg, _fg2, _border;
-    Color _accent, _targetAccent;
+    Color _accent, _targetAccent, _accent2, _targetAccent2;
     bool _accentInit;
 
     internal Color Accent => _accent;
+    internal Color Accent2 => _accent2;
     internal Color Bg => _bg;
     internal Color Fg => _fg;
     internal Color Fg2 => _fg2;
@@ -44,11 +52,36 @@ sealed class PlayerBar : Form
     // Current target taskbar (supports primary & secondary monitors)
     TaskbarInfo? _currentTaskbar;
 
-    // Layout rects
-    Rectangle _cRect, _prev, _play, _next, _text, _bar, _barHit;
+    // Layout rects & dirty cache
+    Rectangle _cRect, _prev, _play, _next, _text, _bar, _barHit, _buttonsBounds;
+    bool _layoutDirty = true;
     int _hover; // 0 none, 1 prev, 2 play, 3 next
+    int _pressedBtn;
     bool _hoverBar;
     bool _hoverWidget;
+
+    // Smooth 60 FPS widget hover, button hover, progress expand & adaptive narrow-mode controls
+    float _widgetHoverAnim;
+    float _barProgHoverAnim;
+    float _narrowBtnsAnim = 1f;
+    readonly float[] _btnHoverAnim = new float[4];
+
+    bool IsAdaptiveNarrow => Settings.BarWidth <= 280;
+
+    // Cached rounded cover thumbnail for PlayerBar + 200ms crossfade on track change
+    Bitmap? _barRoundedCover;
+    Bitmap? _prevBarCover;
+    Bitmap? _barRoundedCoverSrc;
+    int _barRoundedCoverSize, _barRoundedCoverRad;
+    float _barCoverFade = 1f;
+
+    // Optional taskbar karaoke lyrics (replaces artist line when synced line is active)
+    string _barLyricsKey = "";
+    LyricsResult? _barLyrics;
+    CancellationTokenSource? _barLyricsCts;
+    int _barLyricsActiveIdx = -1;
+    bool _hotkeysPaused;
+    readonly Dictionary<int, bool> _hotkeyStatus = new();
 
     // Interaction state
     bool _seeking;
@@ -56,38 +89,49 @@ sealed class PlayerBar : Form
     bool _draggingPos;
     int _dragStartScreenX, _dragStartOffsetX;
 
-    // Flyout & Settings coordination
+    // Flyout, Toast & Settings coordination
     FlyoutForm? _fly;
+    TrackToastForm? _toast;
     SettingsForm? _settingsForm;
     readonly Form _menuHost;
     long _lastFlyClose;
     bool _openOnDown;
+    string _lastToastTrackKey = "";
+    bool _toastPrimed;
 
-    // Inline Volume OSD (on mouse wheel over bar — all WASAPI calls run off UI thread)
+    // Inline Volume OSD (on mouse wheel over bar or global player-volume hotkeys — all WASAPI calls run off UI thread)
     readonly object _barVolLock = new();
     VolumeController? _barVol;
     string? _barVolAumid;
     int _barVolGen;
     float _pendingWheelDelta;
+    bool _pendingWheelFromHotkey;
     string? _pendingWheelAumid;
     bool _barVolWorkerRunning;
     float _osdVol;
+    float _displayOsdVol;
+    bool _osdVolInit;
     string _osdLabel = "";
     long _osdUntilTick;
 
-    // Marquee & animation
+    // Smooth timeline interpolation
+    double _displayProgFrac;
+    bool _progInit;
+
+    // Marquee & dt-based animation
     float _marqueeOffset;
-    int _marqueePauseTicks;
+    float _marqueePauseSec;
     string _cachedTitle = "";
     int _cachedTitleWidth;
-    int _eqPhase;
-    int _eqTickSkip;
+    float _eqPhase;
+    float _eqAccumSec;
 
-    // Timers
+    // Timers (dynamic interval: 80ms for idle mini-EQ vs 16ms during active hover/marquee/OSD/accent/seek)
     readonly System.Windows.Forms.Timer _tickTimer = new() { Interval = 500 };
-    readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 40 };
+    readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 16 };
+    readonly Stopwatch _animSw = new();
 
-    public PlayerBar()
+    public PlayerBar(bool openSettingsOnStart = false)
     {
         Settings = AppSettings.Load();
         Strings.SetLanguage(Settings.Language);
@@ -99,9 +143,9 @@ sealed class PlayerBar : Form
         TopMost = true;
         DoubleBuffered = true;
 
-        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Semibold", "Segoe UI" }, 9f);
-        _fArtist = ThemeAndGraphics.PickFont(new[] { "Segoe UI" }, 8f);
-        _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Semibold", "Segoe UI" }, 8f);
+        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 9.25f);
+        _fArtist = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 8.25f);
+        _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.25f);
         _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 10f);
         _menuRenderer = new FluentMenuRenderer(() => _light, () => _accent, () => DeviceDpi / 96f);
         _menuHost = new Form
@@ -123,6 +167,7 @@ sealed class PlayerBar : Form
         Media.StateChanged += OnMediaStateChanged;
         Media.TimelineChanged += OnMediaTimelineChanged;
         Media.SessionSwitched += OnSessionSwitched;
+        LyricsService.OffsetChanged += OnLyricsOffsetChanged;
 
         _tickTimer.Tick += OnMainTick;
         _tickTimer.Start();
@@ -132,8 +177,28 @@ sealed class PlayerBar : Form
         Load += async (_, _) =>
         {
             UpdatePosition();
+            if (openSettingsOnStart) OpenSettings();
             await Media.InitializeAsync();
         };
+    }
+
+    internal void ActivateFromExternalLaunch(bool openSettings)
+    {
+        if (IsDisposed) return;
+        if (openSettings)
+        {
+            OpenSettings();
+            return;
+        }
+        UpdatePosition();
+        OpenFlyout();
+    }
+
+    internal void ExitCleanly()
+    {
+        if (IsDisposed) return;
+        _tray.Visible = false;
+        Application.Exit();
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -154,12 +219,95 @@ sealed class PlayerBar : Form
         NativeMethods.ApplyWindowCorners(Handle, hideBorder: true);
         NativeMethods.ApplyDarkModeAttribute(Handle, !_light);
         ApplyBackdrop();
+        SyncGlobalHotkeys();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == NativeMethods.WM_HOTKEY)
+        {
+            int id = m.WParam.ToInt32();
+            if (id == HotkeyToggleFlyout)
+            {
+                ToggleFlyoutFromTray();
+                return;
+            }
+            if (id == HotkeyToggleLyrics)
+            {
+                OpenFlyoutWithLyrics();
+                return;
+            }
+            if (id == HotkeyVolUp)
+            {
+                QueueBarVolumeDelta(Settings.VolumeStepPercent / 100f, fromGlobalHotkey: true);
+                return;
+            }
+            if (id == HotkeyVolDown)
+            {
+                QueueBarVolumeDelta(-Settings.VolumeStepPercent / 100f, fromGlobalHotkey: true);
+                return;
+            }
+        }
+        base.WndProc(ref m);
+    }
+
+    internal bool IsHotkeyConflict(int id) =>
+        Settings.GlobalHotkeys && !_hotkeysPaused && _hotkeyStatus.TryGetValue(id, out bool ok) && !ok;
+
+    internal void SetHotkeysPaused(bool paused)
+    {
+        if (_hotkeysPaused == paused) return;
+        _hotkeysPaused = paused;
+        SyncGlobalHotkeys();
+    }
+
+    void SyncGlobalHotkeys()
+    {
+        if (!IsHandleCreated) return;
+        UnregisterGlobalHotkeys();
+
+        if (!Settings.GlobalHotkeys || _hotkeysPaused)
+            return;
+
+        RegisterSingleHotkey(HotkeyToggleFlyout, Settings.HotkeyFlyout, allowRepeat: false);
+        RegisterSingleHotkey(HotkeyToggleLyrics, Settings.HotkeyLyrics, allowRepeat: false);
+        RegisterSingleHotkey(HotkeyVolUp, Settings.HotkeyVolUp, allowRepeat: true);
+        RegisterSingleHotkey(HotkeyVolDown, Settings.HotkeyVolDown, allowRepeat: true);
+    }
+
+    void RegisterSingleHotkey(int id, HotkeyBinding? binding, bool allowRepeat)
+    {
+        if (binding == null || !binding.IsEnabled)
+        {
+            _hotkeyStatus.Remove(id);
+            return;
+        }
+        uint mods = binding.Modifiers | (allowRepeat ? 0u : NativeMethods.MOD_NOREPEAT);
+        bool ok = NativeMethods.RegisterHotKey(Handle, id, mods, binding.VirtualKey);
+        _hotkeyStatus[id] = ok;
+    }
+
+    void UnregisterGlobalHotkeys()
+    {
+        if (!IsHandleCreated) return;
+        _hotkeyStatus.Clear();
+        try { NativeMethods.UnregisterHotKey(Handle, HotkeyToggleFlyout); } catch { }
+        try { NativeMethods.UnregisterHotKey(Handle, HotkeyToggleLyrics); } catch { }
+        try { NativeMethods.UnregisterHotKey(Handle, HotkeyVolUp); } catch { }
+        try { NativeMethods.UnregisterHotKey(Handle, HotkeyVolDown); } catch { }
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        _layoutDirty = true;
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
         _cachedTitle = "";
+        _layoutDirty = true;
         UpdatePosition();
         Invalidate();
     }
@@ -219,6 +367,7 @@ sealed class PlayerBar : Form
             BeginInvoke(() =>
             {
                 if (IsDisposed) return;
+                _fly?.InvalidateAudioOnDeviceChange();
                 AudioDeviceChanged?.Invoke();
             });
         }
@@ -236,10 +385,10 @@ sealed class PlayerBar : Form
     {
         bool prevLight = _light;
         _light = ThemeAndGraphics.IsLightTheme(Settings.Theme);
-        _bg = _light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(36, 36, 38);
-        _fg = _light ? Color.FromArgb(24, 24, 26) : Color.FromArgb(248, 248, 250);
-        _fg2 = _light ? Color.FromArgb(98, 98, 104) : Color.FromArgb(170, 170, 176);
-        _border = _light ? Color.FromArgb(28, 0, 0, 0) : Color.FromArgb(32, 255, 255, 255);
+        _bg = _light ? Color.FromArgb(248, 248, 250) : Color.FromArgb(32, 32, 36);
+        _fg = _light ? Color.FromArgb(18, 18, 22) : Color.White;
+        _fg2 = _light ? Color.FromArgb(72, 72, 80) : Color.FromArgb(206, 206, 214);
+        _border = _light ? Color.FromArgb(32, 0, 0, 0) : Color.FromArgb(38, 255, 255, 255);
         if (IsHandleCreated)
         {
             if (prevLight != _light || immediateAccent)
@@ -258,11 +407,16 @@ sealed class PlayerBar : Form
         Color raw = (Settings.DynamicAccent && Media.CoverAccent.HasValue)
             ? Media.CoverAccent.Value
             : ThemeAndGraphics.SystemAccent();
+        Color raw2 = (Settings.DynamicAccent && Media.CoverAccent2.HasValue)
+            ? Media.CoverAccent2.Value
+            : ThemeAndGraphics.ShiftHue(raw, 32f);
         _targetAccent = ThemeAndGraphics.AdjustAccentForTheme(raw, _light);
+        _targetAccent2 = ThemeAndGraphics.AdjustAccentForTheme(raw2, _light);
 
         if (immediate || !_accentInit)
         {
             _accent = _targetAccent;
+            _accent2 = _targetAccent2;
             _accentInit = true;
             RefreshTrayIcon();
         }
@@ -293,7 +447,7 @@ sealed class PlayerBar : Form
     {
         if (IsDisposed) return;
         _marqueeOffset = 0;
-        _marqueePauseTicks = 25;
+        _marqueePauseSec = 0.50f;
         UpdateTargetAccent(immediate: false);
 
         string tipText = string.IsNullOrEmpty(Media.Artist)
@@ -316,45 +470,230 @@ sealed class PlayerBar : Form
             _tray.Text = trayTip;
         }
 
+        if (!_progInit && Media.Duration > TimeSpan.Zero)
+        {
+            _displayProgFrac = GetTargetProgFrac();
+            _progInit = true;
+        }
+        MaybeShowTrackToast();
+        SyncTaskbarLyrics();
         UpdatePosition();
         EnsureAnimTimer();
         Invalidate();
     }
 
+    void MaybeShowTrackToast()
+    {
+        if (!Media.HasSession || string.IsNullOrWhiteSpace(Media.Title))
+        {
+            _lastToastTrackKey = "";
+            return;
+        }
+
+        string key = LyricsService.BuildKey(Media.Title, Media.Artist);
+        if (!_toastPrimed)
+        {
+            _toastPrimed = true;
+            _lastToastTrackKey = key;
+            return;
+        }
+
+        if (string.Equals(key, _lastToastTrackKey, StringComparison.Ordinal))
+        {
+            // Stage 2 cover arrival: update cover seamlessly on the already-visible toast
+            _toast?.UpdateCoverIfShowing(key, Media.CoverSmall ?? Media.Cover);
+            return;
+        }
+
+        _lastToastTrackKey = key;
+        if (!Settings.TrackChangeToast) return;
+        if (_fly is { IsDisposed: false, IsShown: true }) return;
+
+        _toast ??= new TrackToastForm(this);
+        _toast.ShowTrack(key, Media.Title, Media.Artist, Media.FriendlyAppName, Media.CoverSmall ?? Media.Cover);
+    }
+
     void OnMediaTimelineChanged()
     {
         if (IsDisposed) return;
-        if (!_seeking && Visible) Invalidate(_barHit);
+        if (!_progInit && Media.Duration > TimeSpan.Zero)
+        {
+            _displayProgFrac = GetTargetProgFrac();
+            _progInit = true;
+        }
+        if (!_seeking && Visible)
+        {
+            UpdateBarLyricsActiveLine();
+            EnsureAnimTimer();
+            Invalidate(_barHit);
+        }
     }
 
     void OnSessionSwitched()
     {
         DisposeBarVolume();
+        SyncTaskbarLyrics();
+    }
+
+    void OnLyricsOffsetChanged(string trackKey)
+    {
+        if (IsDisposed || !IsHandleCreated || !Settings.TaskbarLyrics) return;
+        if (!string.Equals(_barLyricsKey, trackKey, StringComparison.Ordinal)) return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                if (IsDisposed) return;
+                UpdateBarLyricsActiveLine(forceInvalidate: true);
+            });
+        }
+        catch { }
+    }
+
+    void CancelBarLyricsRequest()
+    {
+        var cts = _barLyricsCts;
+        _barLyricsCts = null;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    void SyncTaskbarLyrics()
+    {
+        if (!Settings.TaskbarLyrics || !Media.HasSession || string.IsNullOrWhiteSpace(Media.Title))
+        {
+            CancelBarLyricsRequest();
+            _barLyricsKey = "";
+            _barLyrics = null;
+            _barLyricsActiveIdx = -1;
+            return;
+        }
+
+        string title = Media.Title;
+        string artist = Media.Artist;
+        string album = Media.AlbumTitle;
+        TimeSpan duration = Media.Duration;
+        string key = LyricsService.BuildKey(title, artist);
+
+        if (string.Equals(_barLyricsKey, key, StringComparison.Ordinal))
+        {
+            UpdateBarLyricsActiveLine();
+            return;
+        }
+
+        CancelBarLyricsRequest();
+        _barLyricsKey = key;
+        _barLyrics = null;
+        _barLyricsActiveIdx = -1;
+
+        if (LyricsService.TryGetCached(title, artist, out var cached) && cached != null)
+        {
+            _barLyrics = cached;
+            UpdateBarLyricsActiveLine(forceInvalidate: true);
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _barLyricsCts = cts;
+        var ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var res = await LyricsService.GetLyricsAsync(title, artist, album, duration, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(() =>
+                {
+                    if (ct.IsCancellationRequested || IsDisposed || !string.Equals(_barLyricsKey, key, StringComparison.Ordinal)) return;
+                    _barLyrics = res;
+                    UpdateBarLyricsActiveLine(forceInvalidate: true);
+                });
+            }
+            catch { }
+        });
+    }
+
+    void UpdateBarLyricsActiveLine(bool forceInvalidate = false)
+    {
+        int nextIdx = -1;
+        if (Settings.TaskbarLyrics && _barLyrics is { Found: true, IsSynced: true } res && res.Lines.Count > 0)
+        {
+            int offsetMs = LyricsService.GetOffsetMs(_barLyricsKey);
+            nextIdx = LyricsService.FindActiveLineIndex(res.Lines, Media.CurrentPosition(), offsetMs);
+        }
+
+        if (nextIdx != _barLyricsActiveIdx || forceInvalidate)
+        {
+            _barLyricsActiveIdx = nextIdx;
+            if (Visible) Invalidate(_text);
+        }
     }
 
     // ---------- Timers ----------
+    double GetTargetProgFrac()
+    {
+        if (Media.Duration <= TimeSpan.Zero) return 0;
+        return _seeking
+            ? _seekFrac
+            : Math.Clamp(Media.CurrentPosition().TotalSeconds / Media.Duration.TotalSeconds, 0, 1);
+    }
+
     void OnMainTick(object? sender, EventArgs e)
     {
         UpdatePosition();
         if (Media.Playing && Visible && Media.Duration > TimeSpan.Zero && !_seeking)
+        {
+            UpdateBarLyricsActiveLine();
+            EnsureAnimTimer();
             Invalidate(_barHit);
+        }
         if (_osdUntilTick > 0 && Environment.TickCount64 >= _osdUntilTick)
         {
             _osdUntilTick = 0;
+            _osdVolInit = false;
             Invalidate();
         }
     }
 
     void EnsureAnimTimer()
     {
-        bool needColor = _accent != _targetAccent;
+        bool needColor = _accent != _targetAccent || _accent2 != _targetAccent2;
         bool needOsd = _osdUntilTick > Environment.TickCount64;
-        bool needMarquee = Settings.EnableMarquee && _hoverWidget && Visible;
+        bool needMarquee = ((Settings.EnableMarquee && _hoverWidget) || _marqueeOffset > 0.25f) && Visible;
         bool needEq = Media.Playing && Visible;
+        bool needCoverFade = _barCoverFade < 0.995f && Visible;
+        float wTarget = _hoverWidget ? 1f : 0f;
+        float pTarget = (_hoverBar || _seeking) ? 1f : 0f;
+        float nTarget = (!IsAdaptiveNarrow || _hoverWidget) ? 1f : 0f;
+        bool needHover = Visible && (
+            Math.Abs(_widgetHoverAnim - wTarget) > 0.005f ||
+            Math.Abs(_barProgHoverAnim - pTarget) > 0.005f ||
+            Math.Abs(_narrowBtnsAnim - nTarget) > 0.005f ||
+            Math.Abs(_btnHoverAnim[1] - (_hover == 1 ? 1f : 0f)) > 0.005f ||
+            Math.Abs(_btnHoverAnim[2] - (_hover == 2 ? 1f : 0f)) > 0.005f ||
+            Math.Abs(_btnHoverAnim[3] - (_hover == 3 ? 1f : 0f)) > 0.005f);
 
-        if (needColor || needOsd || needMarquee || needEq)
+        double progDiff = Visible && Media.Duration > TimeSpan.Zero
+            ? Math.Abs(_displayProgFrac - GetTargetProgFrac())
+            : 0;
+        bool needProgFast = progDiff > 0.004 || _seeking;
+        bool needProg = progDiff > 0.0005;
+
+        if (needColor || needOsd || needMarquee || needEq || needProg || needCoverFade || needHover)
         {
-            if (!_animTimer.Enabled) _animTimer.Start();
+            // Dynamic cadence: 16ms (~60 FPS) for active interaction/transitions, 80ms (~12.5 FPS) when only mini-EQ/passive progress runs
+            int desiredMs = (needColor || needOsd || needMarquee || needProgFast || needCoverFade || needHover) ? 16 : 80;
+            if (_animTimer.Interval != desiredMs)
+                _animTimer.Interval = desiredMs;
+            if (!_animTimer.Enabled)
+            {
+                _animSw.Restart();
+                _animTimer.Start();
+            }
         }
         else
         {
@@ -362,63 +701,176 @@ sealed class PlayerBar : Form
         }
     }
 
+    static float ExpLerp(float rate, float dt) => 1f - MathF.Exp(-rate * dt);
+
+    static Color StepColor(Color cur, Color target, float factor, out bool reached)
+    {
+        int dr = target.R - cur.R;
+        int dg = target.G - cur.G;
+        int db = target.B - cur.B;
+        if (Math.Abs(dr) <= 2 && Math.Abs(dg) <= 2 && Math.Abs(db) <= 2)
+        {
+            reached = true;
+            return target;
+        }
+        reached = false;
+        int sr = (int)Math.Round(dr * factor);
+        int sg = (int)Math.Round(dg * factor);
+        int sb = (int)Math.Round(db * factor);
+        if (sr == 0 && dr != 0) sr = Math.Sign(dr);
+        if (sg == 0 && dg != 0) sg = Math.Sign(dg);
+        if (sb == 0 && db != 0) sb = Math.Sign(db);
+        return Color.FromArgb(
+            Math.Clamp(cur.R + sr, 0, 255),
+            Math.Clamp(cur.G + sg, 0, 255),
+            Math.Clamp(cur.B + sb, 0, 255));
+    }
+
     void OnAnimTick(object? sender, EventArgs e)
     {
+        float dt = Math.Clamp((float)_animSw.Elapsed.TotalSeconds, 0.001f, 0.12f);
+        _animSw.Restart();
         bool dirty = false;
 
-        // Smooth accent color transition
+        // Smooth dual accent color transition (dt-based)
+        bool colorChanged = false;
+        float colorFactor = ExpLerp(12.5f, dt);
         if (_accent != _targetAccent)
         {
-            int dr = _targetAccent.R - _accent.R;
-            int dg = _targetAccent.G - _accent.G;
-            int db = _targetAccent.B - _accent.B;
-            if (Math.Abs(dr) <= 2 && Math.Abs(dg) <= 2 && Math.Abs(db) <= 2)
-            {
-                _accent = _targetAccent;
-                RefreshTrayIcon();
-            }
-            else
-            {
-                _accent = Color.FromArgb(
-                    _accent.R + (int)Math.Round(dr * 0.22),
-                    _accent.G + (int)Math.Round(dg * 0.22),
-                    _accent.B + (int)Math.Round(db * 0.22));
-            }
+            _accent = StepColor(_accent, _targetAccent, colorFactor, out bool reached);
+            if (reached) RefreshTrayIcon();
+            colorChanged = true;
+        }
+        if (_accent2 != _targetAccent2)
+        {
+            _accent2 = StepColor(_accent2, _targetAccent2, colorFactor, out _);
+            colorChanged = true;
+        }
+        if (colorChanged)
+        {
             AccentChanged?.Invoke();
             dirty = true;
         }
 
-        // Mini playing indicator bars (~12.5 FPS is smooth while halving GDI+ repaints)
-        if (Media.Playing && Visible)
+        // Smooth 60 FPS widget hover, button hover, progress expansion & adaptive narrow controls
+        if (Visible)
         {
-            _eqTickSkip = (_eqTickSkip + 1) & 1;
-            if (_eqTickSkip == 0)
+            static bool StepF(ref float cur, float target, float rate, float d)
             {
-                _eqPhase = (_eqPhase + 2) % 360;
-                Invalidate(_cRect);
+                float diff = target - cur;
+                if (Math.Abs(diff) <= 0.005f)
+                {
+                    if (cur != target) { cur = target; return true; }
+                    return false;
+                }
+                cur += diff * ExpLerp(rate, d);
+                return true;
+            }
+
+            if (StepF(ref _widgetHoverAnim, _hoverWidget ? 1f : 0f, 16f, dt))
+                dirty = true;
+
+            if (StepF(ref _barProgHoverAnim, (_hoverBar || _seeking) ? 1f : 0f, 18f, dt))
+                Invalidate(_barHit);
+
+            float narrowTarget = (!IsAdaptiveNarrow || _hoverWidget) ? 1f : 0f;
+            if (StepF(ref _narrowBtnsAnim, narrowTarget, 16f, dt))
+            {
+                _layoutDirty = true;
+                dirty = true;
+            }
+
+            bool btnHoverDirty = false;
+            for (int i = 1; i <= 3; i++)
+                if (StepF(ref _btnHoverAnim[i], _hover == i ? 1f : 0f, 18f, dt))
+                    btnHoverDirty = true;
+            if (btnHoverDirty) Invalidate(_buttonsBounds);
+        }
+
+        // Cover art crossfade (200ms)
+        if (_barCoverFade < 1f)
+        {
+            _barCoverFade = Math.Min(1f, _barCoverFade + dt / 0.21f);
+            Invalidate(_cRect);
+            if (_barCoverFade >= 1f && _prevBarCover != null)
+            {
+                _prevBarCover.Dispose();
+                _prevBarCover = null;
             }
         }
 
-        // Hover marquee for overflowing title (cached title width)
+        // Mini playing indicator bars (~12.5 FPS smooth without waking UI 50x/sec when idle)
+        if (Media.Playing && Visible)
+        {
+            _eqAccumSec += dt;
+            if (_eqAccumSec >= 0.075f)
+            {
+                _eqPhase = (_eqPhase + _eqAccumSec * 25f) % 360f;
+                _eqAccumSec = 0f;
+                Invalidate(_cRect);
+                if (Settings.TaskbarLyrics && _barLyrics is { Found: true, IsSynced: true })
+                    UpdateBarLyricsActiveLine();
+            }
+        }
+
+        // Smooth progress bar glide on seek, track change, and playback progression
+        if (Visible)
+        {
+            if (Media.Duration > TimeSpan.Zero)
+            {
+                double targetProg = GetTargetProgFrac();
+                double pDiff = targetProg - _displayProgFrac;
+                if (Math.Abs(pDiff) > 0.0005)
+                {
+                    _displayProgFrac += pDiff * ExpLerp(_seeking ? 32f : 14f, dt);
+                    Invalidate(_barHit);
+                }
+                else if (_displayProgFrac != targetProg)
+                {
+                    _displayProgFrac = targetProg;
+                    Invalidate(_barHit);
+                }
+            }
+            else if (_displayProgFrac != 0)
+            {
+                _displayProgFrac = 0;
+                Invalidate(_barHit);
+            }
+        }
+
+        // Smooth inline volume OSD glide
+        if (_osdUntilTick > Environment.TickCount64 && _osdVolInit)
+        {
+            float vDiff = _osdVol - _displayOsdVol;
+            if (Math.Abs(vDiff) > 0.002f)
+            {
+                _displayOsdVol += vDiff * ExpLerp(16f, dt);
+                Invalidate(_text);
+            }
+            else if (_displayOsdVol != _osdVol)
+            {
+                _displayOsdVol = _osdVol;
+                Invalidate(_text);
+            }
+        }
+
+        // Hover marquee for overflowing title with seamless loop and smooth ease-back on leave
         if (Settings.EnableMarquee && _hoverWidget && Visible && !_draggingPos)
         {
-            if (!string.Equals(_cachedTitle, Media.Title, StringComparison.Ordinal))
-            {
-                _cachedTitle = Media.Title;
-                _cachedTitleWidth = TextRenderer.MeasureText(_cachedTitle, _fTitle, new Size(int.MaxValue, int.MaxValue),
-                    TextFormatFlags.NoPadding).Width;
-            }
+            EnsureCachedTitleWidth();
             int overflow = _cachedTitleWidth - _text.Width;
-            if (overflow > 4)
+            if (overflow > 3)
             {
-                if (_marqueePauseTicks > 0) _marqueePauseTicks--;
+                if (_marqueePauseSec > 0f) _marqueePauseSec -= dt;
                 else
                 {
-                    _marqueeOffset += 1.1f;
-                    if (_marqueeOffset >= overflow + 18)
+                    float s = DeviceDpi / 96f;
+                    float loopSpan = _cachedTitleWidth + 28f * s;
+                    _marqueeOffset += 34f * s * dt;
+                    if (_marqueeOffset >= loopSpan)
                     {
                         _marqueeOffset = 0;
-                        _marqueePauseTicks = 30;
+                        _marqueePauseSec = 0.80f;
                     }
                     Invalidate(_text);
                 }
@@ -429,9 +881,10 @@ sealed class PlayerBar : Form
                 Invalidate(_text);
             }
         }
-        else if (_marqueeOffset != 0)
+        else if (_marqueeOffset > 0.25f)
         {
-            _marqueeOffset = 0;
+            _marqueeOffset *= MathF.Exp(-10f * dt);
+            if (_marqueeOffset <= 0.35f) _marqueeOffset = 0;
             Invalidate(_text);
         }
 
@@ -439,6 +892,7 @@ sealed class PlayerBar : Form
         if (_osdUntilTick > 0 && Environment.TickCount64 >= _osdUntilTick)
         {
             _osdUntilTick = 0;
+            _osdVolInit = false;
             dirty = true;
         }
 
@@ -523,9 +977,7 @@ sealed class PlayerBar : Form
 
     static int ComputeRightBeforeTrayX(TaskbarInfo tb, int barW, float s)
     {
-        IntPtr tray = NativeMethods.FindWindowEx(tb.Hwnd, IntPtr.Zero, "TrayNotifyWnd", null);
-        if (tray == IntPtr.Zero)
-            tray = NativeMethods.FindWindowEx(tb.Hwnd, IntPtr.Zero, "ClockButton", null);
+        IntPtr tray = NativeMethods.FindCachedTrayChild(tb.Hwnd);
 
         if (tray != IntPtr.Zero && NativeMethods.GetWindowRect(tray, out var tr) && tr.Left > tb.Rect.Left + barW)
             return tr.Left - barW - (int)(10 * s);
@@ -562,7 +1014,7 @@ sealed class PlayerBar : Form
         _tray.Visible = true;
     }
 
-    static void DisposeMenuItems(ToolStripItemCollection items)
+    internal static void DisposeMenuItems(ToolStripItemCollection items)
     {
         if (items.Count == 0) return;
         var snapshot = new ToolStripItem[items.Count];
@@ -590,7 +1042,7 @@ sealed class PlayerBar : Form
         _menu.Items.Add(_menuRenderer.CreateSeparator());
 
         // Quick controls
-        bool flyOpen = _fly is { IsDisposed: false };
+        bool flyOpen = _fly is { IsDisposed: false, IsShown: true };
         _menu.Items.Add(_menuRenderer.CreateItem(
             flyOpen ? Strings.CollapseMiniPlayer : Strings.OpenMiniPlayer,
             iconGlyph: flyOpen ? "\uE73F" : "\uE740",
@@ -687,7 +1139,9 @@ sealed class PlayerBar : Form
         bool language = false,
         bool resetMonitor = false,
         bool closeFlyout = false,
-        bool notifyFlyout = false)
+        bool notifyFlyout = false,
+        bool taskbarLyrics = false,
+        bool hotkeys = false)
     {
         Settings.Save();
 
@@ -697,13 +1151,23 @@ sealed class PlayerBar : Form
         {
             Strings.SetLanguage(Settings.Language);
             DisposeBarVolume();
+            if (_fly is { IsDisposed: false, IsShown: false })
+                _fly.InvalidateAudioOnDeviceChange();
             Media.RefreshLanguage();
         }
         if (theme) ApplyTheme(immediateAccent: false);
         else if (backdrop) ApplyBackdrop();
         else if (accent) UpdateTargetAccent(immediate: false);
 
-        if (position) UpdatePosition();
+        if (taskbarLyrics) SyncTaskbarLyrics();
+        if (hotkeys) SyncGlobalHotkeys();
+
+        if (position)
+        {
+            _layoutDirty = true;
+            UpdatePosition();
+            EnsureAnimTimer();
+        }
         Invalidate();
 
         if (language) LanguageChanged?.Invoke();
@@ -718,14 +1182,15 @@ sealed class PlayerBar : Form
         _menu.Show(screenPos);
     }
 
-    // ---------- Inline Bar Volume (non-blocking background worker) ----------
-    void QueueBarVolumeDelta(float delta)
+    // ---------- Inline Bar Volume & Global Player Volume (non-blocking background worker) ----------
+    void QueueBarVolumeDelta(float delta, bool fromGlobalHotkey = false)
     {
         string? targetAumid = Media.Aumid;
         bool startWorker = false;
         lock (_barVolLock)
         {
             _pendingWheelDelta += delta;
+            _pendingWheelFromHotkey |= fromGlobalHotkey;
             _pendingWheelAumid = targetAumid;
             if (!_barVolWorkerRunning)
             {
@@ -743,6 +1208,7 @@ sealed class PlayerBar : Form
         while (true)
         {
             float delta;
+            bool fromHotkey;
             int gen;
             VolumeController? currentVol;
             string? currentAumid;
@@ -756,7 +1222,9 @@ sealed class PlayerBar : Form
                     return;
                 }
                 delta = _pendingWheelDelta;
+                fromHotkey = _pendingWheelFromHotkey;
                 _pendingWheelDelta = 0f;
+                _pendingWheelFromHotkey = false;
                 wantedAumid = _pendingWheelAumid;
                 gen = _barVolGen;
                 currentVol = _barVol;
@@ -802,11 +1270,27 @@ sealed class PlayerBar : Form
                     BeginInvoke(() =>
                     {
                         if (IsDisposed) return;
-                        _osdVol = nextVal;
-                        _osdLabel = label;
-                        _osdUntilTick = Environment.TickCount64 + 1400;
-                        EnsureAnimTimer();
-                        Invalidate();
+                        if (Visible)
+                        {
+                            bool wasShowing = _osdUntilTick > Environment.TickCount64 && _osdVolInit;
+                            _osdVol = nextVal;
+                            if (!wasShowing)
+                            {
+                                _displayOsdVol = Math.Clamp(nextVal - delta, 0f, 1f);
+                                _osdVolInit = true;
+                            }
+                            _osdLabel = label;
+                            _osdUntilTick = Environment.TickCount64 + 1400;
+                            EnsureAnimTimer();
+                            Invalidate();
+                        }
+
+                        // Show floating glass volume OSD in corner when triggered via global hotkey (works in fullscreen games/apps!)
+                        if (fromHotkey && _fly is not { IsDisposed: false, IsShown: true })
+                        {
+                            _toast ??= new TrackToastForm(this);
+                            _toast.ShowVolume(label, nextVal);
+                        }
                     });
                 }
             }
@@ -829,7 +1313,16 @@ sealed class PlayerBar : Form
     }
 
     // ---------- Mouse Interaction ----------
-    int HitButton(Point p) => _prev.Contains(p) ? 1 : _play.Contains(p) ? 2 : _next.Contains(p) ? 3 : 0;
+    int HitButton(Point p)
+    {
+        if (_play.Contains(p)) return 2;
+        if (_narrowBtnsAnim > 0.35f)
+        {
+            if (_prev.Contains(p)) return 1;
+            if (_next.Contains(p)) return 3;
+        }
+        return 0;
+    }
 
     double BarFrac(int x) => Math.Clamp((x - _bar.X) / (double)Math.Max(1, _bar.Width), 0, 1);
 
@@ -837,13 +1330,14 @@ sealed class PlayerBar : Form
     {
         base.OnMouseEnter(e);
         _hoverWidget = true;
-        _marqueePauseTicks = 15;
+        _marqueePauseSec = 0.28f;
         EnsureAnimTimer();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        EnsureLayout();
 
         if (_draggingPos)
         {
@@ -858,6 +1352,7 @@ sealed class PlayerBar : Form
         if (_seeking)
         {
             _seekFrac = BarFrac(e.X);
+            EnsureAnimTimer();
             Invalidate(_barHit);
             return;
         }
@@ -872,7 +1367,7 @@ sealed class PlayerBar : Form
         {
             _hover = h;
             _hoverBar = hb;
-            Invalidate();
+            EnsureAnimTimer();
         }
     }
 
@@ -880,17 +1375,16 @@ sealed class PlayerBar : Form
     {
         base.OnMouseLeave(e);
         _hoverWidget = false;
-        if (_hover != 0 || _hoverBar)
-        {
-            _hover = 0;
-            _hoverBar = false;
-            Invalidate();
-        }
+        _hover = 0;
+        _pressedBtn = 0;
+        _hoverBar = false;
+        EnsureAnimTimer();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        EnsureLayout();
 
         if (e.Button == MouseButtons.Right)
             return;
@@ -918,13 +1412,23 @@ sealed class PlayerBar : Form
         if (_barHit.Contains(e.Location) && Media.Duration > TimeSpan.Zero)
         {
             _seeking = true;
+            _layoutDirty = true;
+            EnsureLayout();
             _seekFrac = BarFrac(e.X);
             Capture = true;
+            EnsureAnimTimer();
             Invalidate(_barHit);
             return;
         }
 
-        _openOnDown = _fly is { IsDisposed: false } || Environment.TickCount64 - _lastFlyClose < 700;
+        int btn = HitButton(e.Location);
+        if (btn != 0)
+        {
+            _pressedBtn = btn;
+            Invalidate(_buttonsBounds);
+        }
+
+        _openOnDown = _fly is { IsDisposed: false, IsShown: true } || Environment.TickCount64 - _lastFlyClose < 700;
     }
 
     protected override async void OnMouseUp(MouseEventArgs e)
@@ -938,6 +1442,12 @@ sealed class PlayerBar : Form
         if (e.Button != MouseButtons.Left) return;
         Capture = false;
 
+        if (_pressedBtn != 0)
+        {
+            _pressedBtn = 0;
+            Invalidate(_buttonsBounds);
+        }
+
         if (_draggingPos)
         {
             _draggingPos = false;
@@ -948,7 +1458,10 @@ sealed class PlayerBar : Form
         if (_seeking)
         {
             _seeking = false;
+            _layoutDirty = true;
+            EnsureLayout();
             await Media.SeekAsync(_seekFrac);
+            EnsureAnimTimer();
             Invalidate(_barHit);
             return;
         }
@@ -974,7 +1487,7 @@ sealed class PlayerBar : Form
     {
         if (_openOnDown)
         {
-            if (_fly is { IsDisposed: false }) _fly.CloseSafe();
+            if (_fly is { IsDisposed: false, IsShown: true }) _fly.CloseSafe();
             return;
         }
         OpenFlyout();
@@ -982,7 +1495,7 @@ sealed class PlayerBar : Form
 
     void ToggleFlyoutFromTray()
     {
-        if (_fly is { IsDisposed: false })
+        if (_fly is { IsDisposed: false, IsShown: true })
         {
             _fly.CloseSafe();
             return;
@@ -992,17 +1505,36 @@ sealed class PlayerBar : Form
 
     void OpenFlyout()
     {
-        var f = new FlyoutForm(this);
-        _fly = f;
-        f.FormClosed += (_, _) =>
+        if (_fly is null or { IsDisposed: true })
         {
-            _lastFlyClose = Environment.TickCount64;
-            if (_fly == f) _fly = null;
-        };
-        f.ShowAbove();
+            var f = new FlyoutForm(this);
+            f.Hidden += () => _lastFlyClose = Environment.TickCount64;
+            _fly = f;
+        }
+        _fly.ShowAbove();
+    }
+
+    void OpenFlyoutWithLyrics()
+    {
+        if (_fly is null or { IsDisposed: true })
+        {
+            var f = new FlyoutForm(this);
+            f.Hidden += () => _lastFlyClose = Environment.TickCount64;
+            _fly = f;
+        }
+        _fly.OpenWithLyrics();
     }
 
     // ---------- Layout & Painting ----------
+    void EnsureLayout()
+    {
+        if (_layoutDirty)
+        {
+            ComputeLayout();
+            _layoutDirty = false;
+        }
+    }
+
     void ComputeLayout()
     {
         float s = DeviceDpi / 96f;
@@ -1015,16 +1547,79 @@ sealed class PlayerBar : Form
         int ps = Math.Min((int)(26 * s), Math.Max(16, contentH - (int)(6 * s)));
         int bs = Math.Max(14, ps - (int)(2 * s));
         int cy = contentH / 2;
-        _next = new Rectangle(Width - pad - bs, cy - bs / 2, bs, bs);
-        _play = new Rectangle(_next.Left - ps - (int)(2 * s), cy - ps / 2, ps, ps);
-        _prev = new Rectangle(_play.Left - bs - (int)(2 * s), cy - bs / 2, bs, bs);
+        if (IsAdaptiveNarrow && _narrowBtnsAnim < 0.05f)
+        {
+            _play = new Rectangle(Width - pad - ps, cy - ps / 2, ps, ps);
+            _prev = Rectangle.Empty;
+            _next = Rectangle.Empty;
+            _buttonsBounds = Rectangle.Inflate(_play, 2, 2);
+        }
+        else
+        {
+            _next = new Rectangle(Width - pad - bs, cy - bs / 2, bs, bs);
+            _play = new Rectangle(_next.Left - ps - (int)(2 * s), cy - ps / 2, ps, ps);
+            _prev = new Rectangle(_play.Left - bs - (int)(2 * s), cy - bs / 2, bs, bs);
+            _buttonsBounds = Rectangle.Inflate(Rectangle.Union(Rectangle.Union(_prev, _play), _next), 2, 2);
+        }
 
         int tx = _cRect.Right + (int)(10 * s);
-        _text = new Rectangle(tx, 0, Math.Max(10, _prev.Left - tx - (int)(6 * s)), contentH);
+        int textRightEdge = (IsAdaptiveNarrow && _narrowBtnsAnim < 0.05f) ? _play.Left : _prev.Left;
+        _text = new Rectangle(tx, 0, Math.Max(10, textRightEdge - tx - (int)(6 * s)), contentH);
 
-        int bh = Math.Max(3, (int)((_hoverBar || _seeking ? 4.5f : 3f) * s));
+        int bh = Math.Max(3, (int)(3f * s));
         _bar = new Rectangle(pad + (int)(2 * s), Height - (int)(6.5f * s) - bh / 2, Width - 2 * pad - (int)(4 * s), bh);
-        _barHit = Rectangle.Inflate(_bar, 0, (int)(5 * s));
+        _barHit = Rectangle.Inflate(_bar, 0, (int)(6 * s));
+    }
+
+    Bitmap? GetCachedBarCover(Bitmap? src, int size, int rad)
+    {
+        if (src == null || size <= 0)
+        {
+            if (_barRoundedCoverSrc != null)
+            {
+                _barRoundedCoverSrc = null;
+                _barRoundedCover?.Dispose();
+                _barRoundedCover = null;
+            }
+            _prevBarCover?.Dispose();
+            _prevBarCover = null;
+            _barCoverFade = 1f;
+            return null;
+        }
+
+        if (_barRoundedCover != null && ReferenceEquals(_barRoundedCoverSrc, src)
+            && _barRoundedCoverSize == size && _barRoundedCoverRad == rad)
+            return _barRoundedCover;
+
+        if (_barRoundedCover != null && _barRoundedCoverSrc != null && !ReferenceEquals(_barRoundedCoverSrc, src)
+            && _barRoundedCover.Width == size && _barRoundedCover.Height == size && Visible)
+        {
+            _prevBarCover?.Dispose();
+            _prevBarCover = _barRoundedCover;
+            _barRoundedCover = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            _barCoverFade = 0f;
+            EnsureAnimTimer();
+        }
+        else if (_barRoundedCover == null || _barRoundedCover.Width != size || _barRoundedCover.Height != size)
+        {
+            _barRoundedCover?.Dispose();
+            _barRoundedCover = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            _prevBarCover?.Dispose();
+            _prevBarCover = null;
+            _barCoverFade = 1f;
+        }
+
+        _barRoundedCoverSrc = src;
+        _barRoundedCoverSize = size;
+        _barRoundedCoverRad = rad;
+
+        using var cg = Graphics.FromImage(_barRoundedCover);
+        cg.Clear(Color.Transparent);
+        cg.SmoothingMode = SmoothingMode.AntiAlias;
+        cg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        cg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        ThemeAndGraphics.FillBitmapRounded(cg, src, new Rectangle(0, 0, size, size), rad);
+        return _barRoundedCover;
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1033,26 +1628,53 @@ sealed class PlayerBar : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.InterpolationMode = InterpolationMode.HighQualityBilinear;
-        ComputeLayout();
+        EnsureLayout();
         float s = DeviceDpi / 96f;
         var clip = e.ClipRectangle;
+
+        bool crystalGlass = _backdropActive && Settings.Backdrop == BackdropMode.Glass;
+
+        // Subtle Win11-style glass hover brighten across widget
+        if (_widgetHoverAnim > 0.02f)
+        {
+            int ha = (int)Math.Round((_light ? 22 : 14) * _widgetHoverAnim);
+            using var hbr = new SolidBrush(Color.FromArgb(ha, Color.White));
+            g.FillRectangle(hbr, clip);
+        }
 
         // Subtle ambient accent tint on left side
         var tintRect = new Rectangle(0, 0, Math.Min(Width, (int)(160 * s)), Height);
         if (clip.IntersectsWith(tintRect))
         {
-            using var lg = new LinearGradientBrush(tintRect, Color.FromArgb(_light ? 26 : 36, _accent), Color.FromArgb(0, _accent), 0f);
+            using var lg = new LinearGradientBrush(tintRect, Color.FromArgb(_light ? 24 : (crystalGlass ? 28 : 36), _accent), Color.FromArgb(0, _accent), 0f);
             g.FillRectangle(lg, tintRect);
         }
 
-        // Cover art + mini equalizer badge (uses pre-scaled 64x64 thumbnail for fast repaints)
+        if (crystalGlass)
+            ThemeAndGraphics.DrawCrystalGlassOverlay(g, new Rectangle(0, 0, Width, Height), _light);
+
+        // Cover art + mini equalizer badge (uses cached rounded thumbnail + 200ms crossfade, pixel-exact)
         if (clip.IntersectsWith(_cRect))
         {
             int cRad = (int)(6 * s);
-            var coverBmp = Media.CoverSmall ?? Media.Cover;
+            var coverBmp = GetCachedBarCover(Media.CoverSmall ?? Media.Cover, _cRect.Width, cRad);
             if (coverBmp != null)
             {
-                ThemeAndGraphics.FillBitmapRounded(g, coverBmp, _cRect, cRad);
+                if (_prevBarCover != null && _barCoverFade < 0.995f)
+                {
+                    ThemeAndGraphics.BlitPixelExact(g, _prevBarCover, _cRect.X, _cRect.Y);
+                    using var ia = new ImageAttributes();
+                    var cm = new ColorMatrix { Matrix33 = Math.Clamp(_barCoverFade, 0f, 1f) };
+                    ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                    var prevOff = g.PixelOffsetMode;
+                    g.PixelOffsetMode = PixelOffsetMode.Default;
+                    g.DrawImage(coverBmp, _cRect, 0, 0, coverBmp.Width, coverBmp.Height, GraphicsUnit.Pixel, ia);
+                    g.PixelOffsetMode = prevOff;
+                }
+                else
+                {
+                    ThemeAndGraphics.BlitPixelExact(g, coverBmp, _cRect.X, _cRect.Y);
+                }
             }
             else
             {
@@ -1060,7 +1682,7 @@ sealed class PlayerBar : Form
                 using var br = new SolidBrush(Color.FromArgb(65, _accent));
                 g.FillPath(br, path);
                 ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, _cRect, _accent,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, _light);
             }
 
             if (Media.Playing)
@@ -1075,42 +1697,48 @@ sealed class PlayerBar : Form
             else DrawTrackText(g, s);
         }
 
-        // Transport controls
-        var buttonsBounds = Rectangle.Union(Rectangle.Union(_prev, _play), _next);
-        if (clip.IntersectsWith(buttonsBounds))
+        // Transport controls (with 60 FPS hover glows and adaptive narrow fade)
+        if (clip.IntersectsWith(_buttonsBounds))
         {
             var cf = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
-            DrawRoundBtn(g, _prev, 1, "\uE892", cf, Media.CanSkipPrev);
-            DrawRoundBtn(g, _next, 3, "\uE893", cf, Media.CanSkipNext);
+            if (!_prev.IsEmpty && _narrowBtnsAnim > 0.05f)
+            {
+                DrawRoundBtn(g, _prev, 1, "\uE892", cf, Media.CanSkipPrev, _narrowBtnsAnim);
+                DrawRoundBtn(g, _next, 3, "\uE893", cf, Media.CanSkipNext, _narrowBtnsAnim);
+            }
 
-            var playFill = _hover == 2 ? ThemeAndGraphics.Mix(_accent, _light ? Color.Black : Color.White, 0.15) : _accent;
-            using (var br = new SolidBrush(playFill)) g.FillEllipse(br, _play);
+            var playRect = _pressedBtn == 2 ? Rectangle.Inflate(_play, -1, -1) : _play;
+            var playFill = _btnHoverAnim[2] > 0.02f
+                ? ThemeAndGraphics.Mix(_accent, _light ? Color.Black : Color.White, 0.16 * _btnHoverAnim[2])
+                : _accent;
+            using (var br = new SolidBrush(playFill)) g.FillEllipse(br, playRect);
             var glyph = playFill.GetBrightness() > 0.6f ? Color.FromArgb(24, 24, 24) : Color.White;
-            ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, _play, glyph, cf, _backdropActive);
+            ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, playRect, glyph, cf, _backdropActive, playFill.GetBrightness() > 0.6f);
         }
 
-        // Progress bar
+        // Progress bar (smoothly expands height on hover/seek)
         if (clip.IntersectsWith(_barHit))
         {
-            using (var track = ThemeAndGraphics.RoundRect(_bar, _bar.Height / 2))
+            int dynH = Math.Max(3, (int)Math.Round((3f + 1.8f * _barProgHoverAnim) * s));
+            int cyBar = _bar.Y + _bar.Height / 2;
+            var dynBar = new Rectangle(_bar.X, cyBar - dynH / 2, _bar.Width, dynH);
+
+            using (var track = ThemeAndGraphics.RoundRect(dynBar, dynH / 2))
             using (var br = new SolidBrush(Color.FromArgb(_light ? 38 : 52, _fg)))
                 g.FillPath(br, track);
 
             if (Media.Duration > TimeSpan.Zero)
             {
-                double f = _seeking
-                    ? _seekFrac
-                    : Math.Clamp(Media.CurrentPosition().TotalSeconds / Media.Duration.TotalSeconds, 0, 1);
-                int fw = Math.Max(_bar.Height, (int)(_bar.Width * f));
-                using (var fill = ThemeAndGraphics.RoundRect(new Rectangle(_bar.X, _bar.Y, fw, _bar.Height), _bar.Height / 2))
+                double f = Math.Clamp(_displayProgFrac, 0, 1);
+                int fw = Math.Max(dynH, (int)(dynBar.Width * f));
+                using (var fill = ThemeAndGraphics.RoundRect(new Rectangle(dynBar.X, dynBar.Y, fw, dynH), dynH / 2))
                 using (var br = new SolidBrush(_accent))
                     g.FillPath(br, fill);
             }
         }
 
-        // Subtle inner border
-        using var borderPen = new Pen(_border, 1f);
-        g.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
+        // Subtle glassmorphism border (double-beveled in Crystal Glass mode)
+        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), (int)(8 * s), _accent, _light, crystalGlass);
     }
 
     void DrawMiniEqBadge(Graphics g, Rectangle cover, float s)
@@ -1144,49 +1772,84 @@ sealed class PlayerBar : Form
         int lh = (int)(15 * s);
         int ty = (_text.Height - lh * 2) / 2;
 
-        if (string.IsNullOrEmpty(Media.Artist))
+        // Optional taskbar karaoke lyrics line replaces the artist line when an active synced lyric exists
+        string? activeLyric = null;
+        if (Settings.TaskbarLyrics && _barLyrics is { Found: true, IsSynced: true } res
+            && _barLyricsActiveIdx >= 0 && _barLyricsActiveIdx < res.Lines.Count)
+        {
+            string lText = res.Lines[_barLyricsActiveIdx].Text;
+            if (!string.IsNullOrWhiteSpace(lText) && lText != "♪")
+                activeLyric = "♪ " + lText;
+        }
+
+        string secondLine = activeLyric ?? Media.Artist;
+        if (string.IsNullOrEmpty(secondLine))
         {
             DrawTitleWithOptionalMarquee(g, new Rectangle(_text.X, 0, _text.Width, _text.Height), tf);
         }
         else
         {
             DrawTitleWithOptionalMarquee(g, new Rectangle(_text.X, ty, _text.Width, lh), tf);
-            ThemeAndGraphics.DrawText(g, Media.Artist, _fArtist, new Rectangle(_text.X, ty + lh, _text.Width, lh), _fg2, tf, _backdropActive);
+            Color subCol = activeLyric != null
+                ? ThemeAndGraphics.Mix(_accent, _fg, _light ? 0.35 : 0.55)
+                : _fg2;
+            ThemeAndGraphics.DrawText(g, secondLine, _fArtist, new Rectangle(_text.X, ty + lh, _text.Width, lh), subCol, tf, _backdropActive, _light);
+        }
+    }
+
+    void EnsureCachedTitleWidth()
+    {
+        if (!string.Equals(_cachedTitle, Media.Title, StringComparison.Ordinal))
+        {
+            _cachedTitle = Media.Title;
+            _cachedTitleWidth = ThemeAndGraphics.MeasureGdiPlusWidth(_cachedTitle, _fTitle, DeviceDpi);
         }
     }
 
     void DrawTitleWithOptionalMarquee(Graphics g, Rectangle rect, TextFormatFlags defaultFlags)
     {
-        if (_marqueeOffset > 0.5f)
+        EnsureCachedTitleWidth();
+        bool overflows = _cachedTitleWidth > rect.Width + 2;
+        if (overflows || _marqueeOffset > 0.25f)
         {
-            var saved = g.Save();
-            g.SetClip(rect);
-            var shifted = new Rectangle(rect.X - (int)_marqueeOffset, rect.Y, rect.Width + (int)_marqueeOffset + 200, rect.Height);
-            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, shifted, _fg,
-                TextFormatFlags.NoPadding | TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine, _backdropActive);
-            g.Restore(saved);
+            float s = DeviceDpi / 96f;
+            bool scrolling = _marqueeOffset > 0.5f;
+            ThemeAndGraphics.DrawFadedText(
+                g,
+                Media.Title,
+                _fTitle,
+                rect,
+                _fg,
+                _light,
+                dropShadow: true,
+                scrollOffset: _marqueeOffset,
+                fadeLeft: scrolling,
+                fadeRight: true,
+                fadeWidthPx: Math.Max(10, (int)(16 * s)),
+                loopGapPx: scrolling ? (int)(28 * s) : 0);
         }
         else
         {
-            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags, _backdropActive);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags, _backdropActive, _light, dropShadow: true);
         }
     }
 
     void DrawInlineVolumeOsd(Graphics g, float s)
     {
-        string icon = _osdVol <= 0.001f ? "\uE74F" : _osdVol < 0.34f ? "\uE993" : _osdVol < 0.67f ? "\uE994" : "\uE995";
+        float shownVol = Math.Clamp(_osdVolInit ? _displayOsdVol : _osdVol, 0f, 1f);
+        string icon = shownVol <= 0.001f ? "\uE74F" : shownVol < 0.34f ? "\uE993" : shownVol < 0.67f ? "\uE994" : "\uE995";
         int lh = (int)(15 * s);
         int top = (_text.Height - lh * 2) / 2;
 
         var labelRect = new Rectangle(_text.X, top, _text.Width, lh);
-        string text = $"{_osdLabel} · {(int)Math.Round(_osdVol * 100)}%";
+        string text = $"{_osdLabel} · {(int)Math.Round(shownVol * 100)}%";
         ThemeAndGraphics.DrawText(g, text, _fSmall, labelRect, _fg,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, _backdropActive);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, _backdropActive, _light, dropShadow: true);
 
         int iconW = (int)(16 * s);
         var iconRect = new Rectangle(_text.X, top + lh, iconW, lh);
         ThemeAndGraphics.DrawText(g, icon, _fIcon, iconRect, _accent,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, _light);
 
         int trackH = Math.Max(4, (int)(4 * s));
         var trackRect = new Rectangle(iconRect.Right + (int)(4 * s), iconRect.Y + (lh - trackH) / 2,
@@ -1195,7 +1858,7 @@ sealed class PlayerBar : Form
         using (var br = new SolidBrush(Color.FromArgb(_light ? 40 : 55, _fg)))
             g.FillPath(br, track);
 
-        int fw = (int)(trackRect.Width * _osdVol);
+        int fw = (int)(trackRect.Width * shownVol);
         if (fw > 0)
         {
             using var fill = ThemeAndGraphics.RoundRect(new Rectangle(trackRect.X, trackRect.Y, Math.Max(trackH, fw), trackH), trackH / 2);
@@ -1204,12 +1867,15 @@ sealed class PlayerBar : Form
         }
     }
 
-    void DrawRoundBtn(Graphics g, Rectangle r, int id, string glyph, TextFormatFlags cf, bool enabled)
+    void DrawRoundBtn(Graphics g, Rectangle r, int id, string glyph, TextFormatFlags cf, bool enabled, float opacity = 1f)
     {
-        if (_hover == id && enabled)
-            using (var br = new SolidBrush(Color.FromArgb(_light ? 26 : 36, _fg))) g.FillEllipse(br, r);
-        Color col = enabled ? _fg : Color.FromArgb(100, _fg2);
-        ThemeAndGraphics.DrawText(g, glyph, _fIcon, r, col, cf, _backdropActive);
+        float ha = enabled ? _btnHoverAnim[id] * opacity : 0f;
+        var drawRect = (_pressedBtn == id && enabled) ? Rectangle.Inflate(r, -1, -1) : r;
+        if (ha > 0.02f)
+            using (var br = new SolidBrush(Color.FromArgb((int)Math.Round((_light ? 26 : 36) * ha), _fg))) g.FillEllipse(br, drawRect);
+        int txtAlpha = Math.Clamp((int)Math.Round((enabled ? 255 : 100) * opacity), 0, 255);
+        Color col = Color.FromArgb(txtAlpha, enabled ? _fg : _fg2);
+        ThemeAndGraphics.DrawText(g, glyph, _fIcon, drawRect, col, cf, _backdropActive, _light);
     }
 
     // ---------- Autostart ----------
@@ -1247,14 +1913,25 @@ sealed class PlayerBar : Form
             Media.StateChanged -= OnMediaStateChanged;
             Media.TimelineChanged -= OnMediaTimelineChanged;
             Media.SessionSwitched -= OnSessionSwitched;
+            LyricsService.OffsetChanged -= OnLyricsOffsetChanged;
+            CancelBarLyricsRequest();
+            UnregisterGlobalHotkeys();
 
             _tickTimer.Stop(); _tickTimer.Dispose();
             _animTimer.Stop(); _animTimer.Dispose();
-            if (_fly is { IsDisposed: false }) _fly.Close();
+            if (_fly is { IsDisposed: false }) _fly.DisposeFlyout();
+            if (_toast is { IsDisposed: false }) { _toast.Close(); _toast.Dispose(); }
             if (_settingsForm is { IsDisposed: false }) _settingsForm.Close();
             _menuHost.Dispose();
             DisposeBarVolume();
             Media.Dispose();
+            AppSettings.FlushPendingSave();
+
+            _barRoundedCover?.Dispose();
+            _barRoundedCover = null;
+            _prevBarCover?.Dispose();
+            _prevBarCover = null;
+            _barRoundedCoverSrc = null;
 
             DisposeMenuItems(_menu.Items);
             _tray.Visible = false;

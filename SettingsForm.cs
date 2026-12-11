@@ -1,32 +1,59 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 
 namespace TaskbarPlayer;
 
 /// <summary>
-/// Native Windows 11 Fluent settings & appearance window with instant live preview.
-/// Replaces fragile multi-level cascading WinForms context submenus.
+/// Native Windows 11 Fluent Glassmorphism settings window with 3 segmented tabs,
+/// Acrylic/Mica backdrop matching the Flyout, smooth 60 FPS animated toggles & tab indicator,
+/// instant live preview, and one-click reset to defaults.
 /// </summary>
 sealed class SettingsForm : Form
 {
     readonly PlayerBar _bar;
     AppSettings S => _bar.Settings;
 
-    readonly Font _fTitle, _fLabel, _fPill, _fIcon;
+    readonly Font _fTitle, _fTab, _fLabel, _fPill, _fIcon;
     bool _lastLight;
+    BackdropMode _lastBackdrop;
+    bool _backdropActive;
 
-    // Hit-testable interactive elements rebuilt on layout/state change
-    sealed record PillHit(Rectangle Rect, string Label, bool Selected, Action OnClick);
-    sealed record ToggleHit(Rectangle RowRect, Rectangle SwitchRect, string Label, bool Value, Action OnToggle);
+    // 3 segmented tabs: 0 = Widget, 1 = Appearance, 2 = Controls
+    int _activeTab;
+    float _tabAnimPos;
+    int _hoverTab = -1;
+    Rectangle _tabTrackRect;
+    readonly Rectangle[] _tabRects = new Rectangle[3];
+
+    // Hit-testable interactive elements rebuilt per active tab
+    sealed record PillHit(Rectangle Rect, string Label, bool Selected, Action OnClick, bool IsDanger = false, float ProgressFill = -1f);
+    sealed record ToggleHit(string Key, Rectangle RowRect, Rectangle SwitchRect, string Label, bool Value, Action OnToggle);
+    sealed record HotkeyHit(int Id, Rectangle RowRect, Rectangle PillRect, string Label, HotkeyBinding Binding, Action<HotkeyBinding> OnSet);
     sealed record RowLabel(Rectangle Rect, string Text);
+
+    enum UpdateUiState { Idle, Checking, UpToDate, NoReleases, Available, Downloading, Launching, Error }
+
+    UpdateUiState _updateState = UpdateUiState.Idle;
+    UpdateCheckResult? _updateInfo;
+    int _updateProgressPct;
+    CancellationTokenSource? _updateCts;
 
     readonly List<PillHit> _pills = new();
     readonly List<ToggleHit> _toggles = new();
+    readonly List<HotkeyHit> _hotkeys = new();
     readonly List<RowLabel> _labels = new();
+    readonly Dictionary<string, float> _toggleAnim = new(StringComparer.Ordinal);
     Rectangle _headerRect, _closeBtnRect, _dividerRect;
 
     int _hoverPill = -1;
     int _hoverToggle = -1;
+    int _hoverHotkey = -1;
+    int _recordingHotkeyId;
     bool _hoverClose;
+
+    // 60 FPS animation timer for tab pill glide & smooth toggle switches (auto-pauses when settled)
+    readonly System.Windows.Forms.Timer _animTimer = new() { Interval = 16 };
+    readonly Stopwatch _animSw = new();
 
     // Window drag by custom header
     bool _dragging;
@@ -40,6 +67,7 @@ sealed class SettingsForm : Form
     {
         _bar = bar;
         _lastLight = bar.Light;
+        _lastBackdrop = bar.Settings.Backdrop;
 
         Text = "MicroBeat — " + Strings.SettingsWindowTitle;
         FormBorderStyle = FormBorderStyle.None;
@@ -50,10 +78,13 @@ sealed class SettingsForm : Form
         KeyPreview = true;
         BackColor = bar.Bg;
 
-        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Semibold", "Segoe UI" }, 11.5f);
-        _fLabel = ThemeAndGraphics.PickFont(new[] { "Segoe UI Semibold", "Segoe UI" }, 8.75f);
-        _fPill = ThemeAndGraphics.PickFont(new[] { "Segoe UI" }, 8.5f);
+        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Display Semibold", "Segoe UI Semibold", "Segoe UI" }, 11f);
+        _fTab = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.75f);
+        _fLabel = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.5f);
+        _fPill = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 8.5f);
         _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 9.5f);
+
+        _animTimer.Tick += OnAnimTick;
 
         _bar.ThemeOrSettingChanged += OnParentUpdated;
         _bar.LanguageChanged += OnParentUpdated;
@@ -66,8 +97,27 @@ sealed class SettingsForm : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        NativeMethods.ApplyWindowCorners(Handle, hideBorder: false);
+        NativeMethods.ApplyWindowCorners(Handle, hideBorder: true);
         NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+        ApplyBackdrop();
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (_backdropActive)
+        {
+            e.Graphics.Clear(Color.Transparent);
+            return;
+        }
+        base.OnPaintBackground(e);
+    }
+
+    void ApplyBackdrop()
+    {
+        if (!IsHandleCreated) return;
+        _lastBackdrop = _bar.Settings.Backdrop;
+        _backdropActive = NativeMethods.ApplySystemBackdrop(Handle, _lastBackdrop, _bar.Light);
+        BackColor = _backdropActive ? Color.Black : _bar.Bg;
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
@@ -80,35 +130,280 @@ sealed class SettingsForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         base.OnFormClosed(e);
+        StopHotkeyRecording();
+        CancelUpdateTask();
+        _animTimer.Stop();
         _bar.ThemeOrSettingChanged -= OnParentUpdated;
         _bar.LanguageChanged -= OnParentUpdated;
         _bar.AccentChanged -= OnAccentUpdated;
     }
 
+    void CancelUpdateTask()
+    {
+        var cts = _updateCts;
+        _updateCts = null;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    void HandleUpdateButtonClick()
+    {
+        if (_updateState is UpdateUiState.Checking or UpdateUiState.Downloading or UpdateUiState.Launching)
+            return;
+
+        if (_updateState == UpdateUiState.Available && _updateInfo != null)
+        {
+            StartUpdateDownload(_updateInfo);
+            return;
+        }
+
+        StartUpdateCheck();
+    }
+
+    void StartUpdateCheck()
+    {
+        CancelUpdateTask();
+        var cts = new CancellationTokenSource();
+        _updateCts = cts;
+        var ct = cts.Token;
+
+        _updateState = UpdateUiState.Checking;
+        _updateProgressPct = 0;
+        RefreshSelf();
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var res = await UpdateService.CheckForUpdateAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(() =>
+                {
+                    if (ct.IsCancellationRequested || IsDisposed) return;
+                    _updateInfo = res;
+                    _updateState = res.Status switch
+                    {
+                        UpdateCheckStatus.UpdateAvailable => UpdateUiState.Available,
+                        UpdateCheckStatus.UpToDate => UpdateUiState.UpToDate,
+                        UpdateCheckStatus.NoReleasesYet => UpdateUiState.NoReleases,
+                        _ => UpdateUiState.Error
+                    };
+                    RefreshSelf();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            if (IsDisposed) return;
+                            _updateState = UpdateUiState.Error;
+                            RefreshSelf();
+                        });
+                    }
+                    catch { }
+                }
+            }
+        });
+    }
+
+    void StartUpdateDownload(UpdateCheckResult info)
+    {
+        CancelUpdateTask();
+        var cts = new CancellationTokenSource();
+        _updateCts = cts;
+        var ct = cts.Token;
+
+        _updateState = UpdateUiState.Downloading;
+        _updateProgressPct = 0;
+        RefreshSelf();
+
+        var progress = new Progress<int>(pct =>
+        {
+            if (IsDisposed || _updateState != UpdateUiState.Downloading) return;
+            _updateProgressPct = pct;
+            if (pct >= 100) _updateState = UpdateUiState.Launching;
+            RefreshSelf();
+        });
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                bool ok = await UpdateService.DownloadAndLaunchInstallerAsync(info, progress, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || IsDisposed || !IsHandleCreated) return;
+                BeginInvoke(() =>
+                {
+                    if (ct.IsCancellationRequested || IsDisposed) return;
+                    _updateState = ok ? UpdateUiState.Launching : UpdateUiState.Error;
+                    RefreshSelf();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            if (IsDisposed) return;
+                            _updateState = UpdateUiState.Error;
+                            RefreshSelf();
+                        });
+                    }
+                    catch { }
+                }
+            }
+        });
+    }
+
+    string GetUpdateButtonLabel() => _updateState switch
+    {
+        UpdateUiState.Checking => Strings.CheckingUpdates,
+        UpdateUiState.UpToDate => Strings.UpToDate(Strings.AppVersionDisplay),
+        UpdateUiState.NoReleases => Strings.NoReleasesYet(Strings.AppVersionDisplay),
+        UpdateUiState.Available => Strings.InstallUpdate(_updateInfo?.TagName ?? ""),
+        UpdateUiState.Downloading => Strings.DownloadingUpdate(_updateInfo?.TagName ?? "", _updateProgressPct),
+        UpdateUiState.Launching => Strings.LaunchingInstaller,
+        UpdateUiState.Error => Strings.UpdateErrorRetry,
+        _ => Strings.CheckUpdates(Strings.AppVersionDisplay)
+    };
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        if (_recordingHotkeyId != 0)
+        {
+            StopHotkeyRecording();
+            Invalidate();
+        }
+    }
+
+    void StartHotkeyRecording(int id)
+    {
+        _recordingHotkeyId = id;
+        _bar.SetHotkeysPaused(true);
+        Invalidate();
+    }
+
+    void StopHotkeyRecording()
+    {
+        if (_recordingHotkeyId == 0) return;
+        _recordingHotkeyId = 0;
+        _bar.SetHotkeysPaused(false);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (_recordingHotkeyId != 0)
+        {
+            Keys key = keyData & Keys.KeyCode;
+            if (key == Keys.Escape)
+            {
+                StopHotkeyRecording();
+                Invalidate();
+                return true;
+            }
+            if (key is Keys.Back or Keys.Delete)
+            {
+                CommitRecordedHotkey(new HotkeyBinding(0, 0));
+                return true;
+            }
+            if (key is Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
+                or Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey
+                or Keys.Menu or Keys.LMenu or Keys.RMenu
+                or Keys.LWin or Keys.RWin or Keys.None)
+            {
+                return true;
+            }
+
+            uint mods = 0;
+            if ((keyData & Keys.Control) != 0) mods |= NativeMethods.MOD_CONTROL;
+            if ((keyData & Keys.Alt) != 0) mods |= NativeMethods.MOD_ALT;
+            if ((keyData & Keys.Shift) != 0) mods |= NativeMethods.MOD_SHIFT;
+            if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0 ||
+                (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0)
+                mods |= NativeMethods.MOD_WIN;
+
+            if (mods != 0)
+                CommitRecordedHotkey(new HotkeyBinding(mods, (uint)key));
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    void CommitRecordedHotkey(HotkeyBinding next)
+    {
+        int id = _recordingHotkeyId;
+        StopHotkeyRecording();
+        foreach (var h in _hotkeys)
+        {
+            if (h.Id == id)
+            {
+                h.OnSet(next);
+                break;
+            }
+        }
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (_recordingHotkeyId != 0) return;
         if (e.KeyCode == Keys.Escape)
             Close();
+        else if (e.KeyCode == Keys.D1) SelectTab(0);
+        else if (e.KeyCode == Keys.D2) SelectTab(1);
+        else if (e.KeyCode == Keys.D3) SelectTab(2);
     }
 
     void OnParentUpdated()
     {
         if (IsDisposed) return;
-        BackColor = _bar.Bg;
         Text = "MicroBeat — " + Strings.SettingsWindowTitle;
-        if (IsHandleCreated && _lastLight != _bar.Light)
+        if (IsHandleCreated)
         {
-            _lastLight = _bar.Light;
-            NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+            if (_lastLight != _bar.Light)
+            {
+                _lastLight = _bar.Light;
+                NativeMethods.ApplyDarkModeAttribute(Handle, !_bar.Light);
+            }
+            ApplyBackdrop();
         }
-        RebuildLayout(resizeForm: false);
+        else
+        {
+            BackColor = _bar.Bg;
+        }
+        RebuildLayout(resizeForm: true);
         Invalidate();
     }
 
     void OnAccentUpdated()
     {
         if (!IsDisposed) Invalidate();
+    }
+
+    void SelectTab(int tab)
+    {
+        tab = Math.Clamp(tab, 0, 2);
+        if (_activeTab == tab) return;
+        StopHotkeyRecording();
+        _activeTab = tab;
+        _hoverPill = -1;
+        _hoverToggle = -1;
+        _hoverHotkey = -1;
+        RebuildLayout(resizeForm: true);
+        EnsureAnimTimer();
+        Invalidate();
     }
 
     void PositionOnCurrentScreen()
@@ -120,13 +415,86 @@ sealed class SettingsForm : Form
         Location = new Point(x, y);
     }
 
+    // ---------- 60 FPS Animation Loop ----------
+    bool NeedsAnim()
+    {
+        if (Math.Abs(_tabAnimPos - _activeTab) > 0.005f) return true;
+        foreach (var t in _toggles)
+        {
+            float target = t.Value ? 1f : 0f;
+            float cur = _toggleAnim.TryGetValue(t.Key, out var v) ? v : target;
+            if (Math.Abs(cur - target) > 0.005f) return true;
+        }
+        return false;
+    }
+
+    void EnsureAnimTimer()
+    {
+        if (NeedsAnim())
+        {
+            if (!_animTimer.Enabled)
+            {
+                _animSw.Restart();
+                _animTimer.Start();
+            }
+        }
+        else if (_animTimer.Enabled)
+        {
+            _animTimer.Stop();
+        }
+    }
+
+    void OnAnimTick(object? sender, EventArgs e)
+    {
+        if (IsDisposed) { _animTimer.Stop(); return; }
+        float dt = Math.Clamp((float)_animSw.Elapsed.TotalSeconds, 0.001f, 0.05f);
+        _animSw.Restart();
+        float factor = 1f - MathF.Exp(-18f * dt);
+        bool dirty = false;
+
+        float tDiff = _activeTab - _tabAnimPos;
+        if (Math.Abs(tDiff) > 0.005f)
+        {
+            _tabAnimPos += tDiff * factor;
+            dirty = true;
+        }
+        else if (_tabAnimPos != _activeTab)
+        {
+            _tabAnimPos = _activeTab;
+            dirty = true;
+        }
+
+        foreach (var t in _toggles)
+        {
+            float target = t.Value ? 1f : 0f;
+            float cur = _toggleAnim.TryGetValue(t.Key, out var v) ? v : target;
+            float diff = target - cur;
+            if (Math.Abs(diff) > 0.005f)
+            {
+                _toggleAnim[t.Key] = cur + diff * factor;
+                dirty = true;
+            }
+            else if (cur != target)
+            {
+                _toggleAnim[t.Key] = target;
+                dirty = true;
+            }
+        }
+
+        if (dirty) Invalidate();
+        if (!NeedsAnim()) _animTimer.Stop();
+    }
+
+    // ---------- Tabbed Layout ----------
     void RebuildLayout(bool resizeForm)
     {
         _pills.Clear();
         _toggles.Clear();
+        _hotkeys.Clear();
         _labels.Clear();
+        _dividerRect = Rectangle.Empty;
 
-        int w = P(430);
+        int w = P(436);
         int pad = P(20);
         int contentW = w - 2 * pad;
 
@@ -136,15 +504,29 @@ sealed class SettingsForm : Form
         int closeSize = P(28);
         _closeBtnRect = new Rectangle(w - pad + P(4) - closeSize, (headerH - closeSize) / 2, closeSize, closeSize);
 
-        int y = headerH + P(6);
+        // Segmented tab bar (3 equal tabs)
+        int tabY = headerH + P(6);
+        int tabH = P(32);
+        _tabTrackRect = new Rectangle(pad, tabY, contentW, tabH);
+        int tabPad = P(3);
+        int innerW = contentW - tabPad * 2;
+        int singleW = innerW / 3;
+        for (int i = 0; i < 3; i++)
+        {
+            int tx = pad + tabPad + i * singleW;
+            int tw = (i == 2) ? (pad + tabPad + innerW - tx) : singleW;
+            _tabRects[i] = new Rectangle(tx, tabY + tabPad, tw, tabH - tabPad * 2);
+        }
+
+        int y = _tabTrackRect.Bottom + P(14);
 
         void AddOptionRow(string title, (string Text, bool Selected, Action OnClick)[] options)
         {
             int lblH = P(16);
             _labels.Add(new RowLabel(new Rectangle(pad, y, contentW, lblH), title));
-            y += lblH + P(4);
+            y += lblH + P(5);
 
-            int pillH = P(27);
+            int pillH = P(29);
             int gap = P(6);
             int count = options.Length;
             int pillW = (contentW - gap * (count - 1)) / count;
@@ -155,132 +537,301 @@ sealed class SettingsForm : Form
                 var rect = new Rectangle(px, y, actualW, pillH);
                 _pills.Add(new PillHit(rect, options[i].Text, options[i].Selected, options[i].OnClick));
             }
-            y += pillH + P(9);
+            y += pillH + P(11);
         }
 
-        // 1. Taskbar position
-        AddOptionRow(Strings.TaskbarPosition, new (string, bool, Action)[]
+        void AddDivider()
         {
-            (Strings.PositionLeft, S.PositionMode == BarPositionMode.Left, () => ApplyPosition(BarPositionMode.Left)),
-            (Strings.PositionAfterStart, S.PositionMode == BarPositionMode.LeftAfterStart, () => ApplyPosition(BarPositionMode.LeftAfterStart)),
-            (Strings.PositionBeforeTray, S.PositionMode == BarPositionMode.RightBeforeTray, () => ApplyPosition(BarPositionMode.RightBeforeTray)),
-            (Strings.PositionCustom, S.PositionMode == BarPositionMode.Custom, () => ApplyPosition(BarPositionMode.Custom))
-        });
-
-        // 2. Monitor (shown when multiple screens exist or non-primary selected)
-        var screens = Screen.AllScreens;
-        if (screens.Length > 1 || S.MonitorIndex >= 0)
-        {
-            var monOpts = new List<(string, bool, Action)>
-            {
-                (Strings.MonitorPrimary, S.MonitorIndex == -1, () => ApplyMonitor(-1))
-            };
-            for (int i = 0; i < Math.Min(screens.Length, 4); i++)
-            {
-                int idx = i;
-                monOpts.Add((Strings.MonitorShort(i + 1), S.MonitorIndex == idx, () => ApplyMonitor(idx)));
-            }
-            AddOptionRow(Strings.Monitor, monOpts.ToArray());
+            _dividerRect = new Rectangle(pad, y + P(1), contentW, 1);
+            y += P(10);
         }
 
-        // 3. Width
-        AddOptionRow(Strings.WidgetWidth, new (string, bool, Action)[]
+        void AddToggleRow(string key, string label, bool val, Action onToggle)
         {
-            ("280 px", S.BarWidth == 280, () => ApplyWidth(280)),
-            ("360 px", S.BarWidth == 360, () => ApplyWidth(360)),
-            ("440 px", S.BarWidth == 440, () => ApplyWidth(440))
-        });
+            if (!_toggleAnim.ContainsKey(key))
+                _toggleAnim[key] = val ? 1f : 0f;
 
-        // 4. Vertical margin
-        AddOptionRow(Strings.VerticalMargin, new (string, bool, Action)[]
-        {
-            ("0 px", S.VerticalMargin == 0, () => ApplyMargin(0)),
-            ("3 px", S.VerticalMargin == 3, () => ApplyMargin(3)),
-            ("5 px", S.VerticalMargin == 5, () => ApplyMargin(5)),
-            ("8 px", S.VerticalMargin == 8, () => ApplyMargin(8))
-        });
-
-        // 5. Theme
-        AddOptionRow(Strings.Theme, new (string, bool, Action)[]
-        {
-            (Strings.ThemeSystem, S.Theme == ThemeOverride.System, () => ApplyTheme(ThemeOverride.System)),
-            (Strings.ThemeDark, S.Theme == ThemeOverride.Dark, () => ApplyTheme(ThemeOverride.Dark)),
-            (Strings.ThemeLight, S.Theme == ThemeOverride.Light, () => ApplyTheme(ThemeOverride.Light))
-        });
-
-        // 6. Window backdrop
-        if (NativeMethods.IsBackdropSupported)
-        {
-            AddOptionRow(Strings.WindowBackdrop, new (string, bool, Action)[]
-            {
-                (Strings.BackdropAcrylic, S.Backdrop == BackdropMode.Acrylic, () => ApplyBackdrop(BackdropMode.Acrylic)),
-                (Strings.BackdropMica, S.Backdrop == BackdropMode.Mica, () => ApplyBackdrop(BackdropMode.Mica)),
-                (Strings.BackdropSolid, S.Backdrop == BackdropMode.Solid, () => ApplyBackdrop(BackdropMode.Solid))
-            });
-        }
-
-        // 7. Volume step & Language side-by-side or stacked cleanly
-        AddOptionRow(Strings.VolumeStep, new (string, bool, Action)[]
-        {
-            ("2%", S.VolumeStepPercent == 2, () => ApplyVolumeStep(2)),
-            ("5%", S.VolumeStepPercent == 5, () => ApplyVolumeStep(5)),
-            ("10%", S.VolumeStepPercent == 10, () => ApplyVolumeStep(10))
-        });
-
-        AddOptionRow(Strings.Language, new (string, bool, Action)[]
-        {
-            (Strings.LanguageSystem, S.Language == AppLanguage.System, () => ApplyLanguage(AppLanguage.System)),
-            ("English", S.Language == AppLanguage.English, () => ApplyLanguage(AppLanguage.English)),
-            ("Русский", S.Language == AppLanguage.Russian, () => ApplyLanguage(AppLanguage.Russian))
-        });
-
-        // Divider before toggles
-        _dividerRect = new Rectangle(pad, y + P(2), contentW, 1);
-        y += P(10);
-
-        void AddToggleRow(string label, bool val, Action onToggle)
-        {
-            int rowH = P(29);
-            int swW = P(38), swH = P(19);
+            int rowH = P(32);
+            int swW = P(40), swH = P(20);
             var rowRect = new Rectangle(pad - P(6), y, contentW + P(12), rowH);
             var swRect = new Rectangle(pad + contentW - swW, y + (rowH - swH) / 2, swW, swH);
-            _toggles.Add(new ToggleHit(rowRect, swRect, label, val, onToggle));
-            y += rowH + P(2);
+            _toggles.Add(new ToggleHit(key, rowRect, swRect, label, val, onToggle));
+            y += rowH + P(3);
         }
 
-        AddToggleRow(Strings.DynamicAccent, S.DynamicAccent, () =>
+        if (_activeTab == 0)
         {
-            S.DynamicAccent = !S.DynamicAccent;
-            _bar.ApplySettingsUpdate(accent: true, notifyFlyout: true);
-            RefreshSelf();
-        });
-        AddToggleRow(Strings.SpectrumVisualizer, S.ShowVisualizer, () =>
-        {
-            S.ShowVisualizer = !S.ShowVisualizer;
-            _bar.ApplySettingsUpdate(notifyFlyout: true);
-            RefreshSelf();
-        });
-        AddToggleRow(Strings.MarqueeTitle, S.EnableMarquee, () =>
-        {
-            S.EnableMarquee = !S.EnableMarquee;
-            _bar.ApplySettingsUpdate();
-            RefreshSelf();
-        });
-        AddToggleRow(Strings.HideWhenIdle, S.HideWhenIdle, () =>
-        {
-            S.HideWhenIdle = !S.HideWhenIdle;
-            _bar.ApplySettingsUpdate(position: true);
-            RefreshSelf();
-        });
-        AddToggleRow(Strings.StartWithWindows, PlayerBar.IsAutostart(), () =>
-        {
-            PlayerBar.SetAutostart(!PlayerBar.IsAutostart());
-            RefreshSelf();
-        });
+            // TAB 0: WIDGET (Position, Monitor, Width, Margin, Taskbar Lyrics, Hide When Idle)
+            AddOptionRow(Strings.TaskbarPosition, new (string, bool, Action)[]
+            {
+                (Strings.PositionLeft, S.PositionMode == BarPositionMode.Left, () => ApplyPosition(BarPositionMode.Left)),
+                (Strings.PositionAfterStart, S.PositionMode == BarPositionMode.LeftAfterStart, () => ApplyPosition(BarPositionMode.LeftAfterStart)),
+                (Strings.PositionBeforeTray, S.PositionMode == BarPositionMode.RightBeforeTray, () => ApplyPosition(BarPositionMode.RightBeforeTray)),
+                (Strings.PositionCustom, S.PositionMode == BarPositionMode.Custom, () => ApplyPosition(BarPositionMode.Custom))
+            });
 
-        int totalH = y + P(12);
+            var screens = Screen.AllScreens;
+            if (screens.Length > 1 || S.MonitorIndex >= 0)
+            {
+                var monOpts = new List<(string, bool, Action)>
+                {
+                    (Strings.MonitorPrimary, S.MonitorIndex == -1, () => ApplyMonitor(-1))
+                };
+                for (int i = 0; i < Math.Min(screens.Length, 4); i++)
+                {
+                    int idx = i;
+                    monOpts.Add((Strings.MonitorShort(i + 1), S.MonitorIndex == idx, () => ApplyMonitor(idx)));
+                }
+                AddOptionRow(Strings.Monitor, monOpts.ToArray());
+            }
+
+            AddOptionRow(Strings.WidgetWidth, new (string, bool, Action)[]
+            {
+                ("280 px", S.BarWidth == 280, () => ApplyWidth(280)),
+                ("360 px", S.BarWidth == 360, () => ApplyWidth(360)),
+                ("440 px", S.BarWidth == 440, () => ApplyWidth(440))
+            });
+
+            AddOptionRow(Strings.VerticalMargin, new (string, bool, Action)[]
+            {
+                ("0 px", S.VerticalMargin == 0, () => ApplyMargin(0)),
+                ("3 px", S.VerticalMargin == 3, () => ApplyMargin(3)),
+                ("5 px", S.VerticalMargin == 5, () => ApplyMargin(5)),
+                ("8 px", S.VerticalMargin == 8, () => ApplyMargin(8))
+            });
+
+            AddDivider();
+
+            AddToggleRow("taskbarLyrics", Strings.TaskbarLyrics, S.TaskbarLyrics, () =>
+            {
+                S.TaskbarLyrics = !S.TaskbarLyrics;
+                _bar.ApplySettingsUpdate(taskbarLyrics: true);
+                RefreshSelf();
+            });
+            AddToggleRow("trackToast", Strings.TrackChangeToast, S.TrackChangeToast, () =>
+            {
+                S.TrackChangeToast = !S.TrackChangeToast;
+                _bar.ApplySettingsUpdate();
+                RefreshSelf();
+            });
+            AddToggleRow("hideIdle", Strings.HideWhenIdle, S.HideWhenIdle, () =>
+            {
+                S.HideWhenIdle = !S.HideWhenIdle;
+                _bar.ApplySettingsUpdate(position: true);
+                RefreshSelf();
+            });
+        }
+        else if (_activeTab == 1)
+        {
+            // TAB 1: APPEARANCE (1-Click Presets, Theme, Backdrop, Visualizer Style, Toggles)
+            AddOptionRow(Strings.PresetsTitle, new (string, bool, Action)[]
+            {
+                (Strings.PresetCrystalGlass, IsPresetCrystalGlass(), ApplyPresetCrystalGlass),
+                (Strings.PresetMinimal280, IsPresetMinimal280(), ApplyPresetMinimal280),
+                (Strings.PresetKaraoke, IsPresetKaraoke(), ApplyPresetKaraoke)
+            });
+
+            AddOptionRow(Strings.Theme, new (string, bool, Action)[]
+            {
+                (Strings.ThemeSystem, S.Theme == ThemeOverride.System, () => ApplyTheme(ThemeOverride.System)),
+                (Strings.ThemeDark, S.Theme == ThemeOverride.Dark, () => ApplyTheme(ThemeOverride.Dark)),
+                (Strings.ThemeLight, S.Theme == ThemeOverride.Light, () => ApplyTheme(ThemeOverride.Light))
+            });
+
+            if (NativeMethods.IsBackdropSupported)
+            {
+                AddOptionRow(Strings.WindowBackdrop, new (string, bool, Action)[]
+                {
+                    (Strings.BackdropAcrylic, S.Backdrop == BackdropMode.Acrylic, () => ApplyBackdrop(BackdropMode.Acrylic)),
+                    (Strings.BackdropGlass, S.Backdrop == BackdropMode.Glass, () => ApplyBackdrop(BackdropMode.Glass)),
+                    (Strings.BackdropMica, S.Backdrop == BackdropMode.Mica, () => ApplyBackdrop(BackdropMode.Mica)),
+                    (Strings.BackdropSolid, S.Backdrop == BackdropMode.Solid, () => ApplyBackdrop(BackdropMode.Solid))
+                });
+            }
+
+            AddOptionRow(Strings.VisualizerStyleTitle, new (string, bool, Action)[]
+            {
+                (Strings.VisualizerBars, S.VisualizerStyle == VisualizerStyle.Bars, () => ApplyVisualizerStyle(VisualizerStyle.Bars)),
+                (Strings.VisualizerWave, S.VisualizerStyle == VisualizerStyle.MirrorWave, () => ApplyVisualizerStyle(VisualizerStyle.MirrorWave)),
+                (Strings.VisualizerPulse, S.VisualizerStyle == VisualizerStyle.AmbientPulse, () => ApplyVisualizerStyle(VisualizerStyle.AmbientPulse))
+            });
+
+            AddDivider();
+
+            AddToggleRow("dynAccent", Strings.DynamicAccent, S.DynamicAccent, () =>
+            {
+                S.DynamicAccent = !S.DynamicAccent;
+                _bar.ApplySettingsUpdate(accent: true, notifyFlyout: true);
+                RefreshSelf();
+            });
+            AddToggleRow("blurCover", Strings.BlurredCoverBackdrop, S.BlurredCoverBackdrop, () =>
+            {
+                S.BlurredCoverBackdrop = !S.BlurredCoverBackdrop;
+                _bar.ApplySettingsUpdate(notifyFlyout: true);
+                RefreshSelf();
+            });
+            AddToggleRow("visualizer", Strings.SpectrumVisualizer, S.ShowVisualizer, () =>
+            {
+                S.ShowVisualizer = !S.ShowVisualizer;
+                _bar.ApplySettingsUpdate(notifyFlyout: true);
+                RefreshSelf();
+            });
+            AddToggleRow("marquee", Strings.MarqueeTitle, S.EnableMarquee, () =>
+            {
+                S.EnableMarquee = !S.EnableMarquee;
+                _bar.ApplySettingsUpdate();
+                RefreshSelf();
+            });
+            AddToggleRow("compact", Strings.CompactMiniPlayer, S.CompactFlyout, () =>
+            {
+                S.CompactFlyout = !S.CompactFlyout;
+                _bar.ApplySettingsUpdate(notifyFlyout: true);
+                RefreshSelf();
+            });
+        }
+        else
+        {
+            // TAB 2: CONTROLS (Volume Step, Language, Global Hotkeys, Autostart, Reset Defaults)
+            AddOptionRow(Strings.VolumeStep, new (string, bool, Action)[]
+            {
+                ("2%", S.VolumeStepPercent == 2, () => ApplyVolumeStep(2)),
+                ("5%", S.VolumeStepPercent == 5, () => ApplyVolumeStep(5)),
+                ("10%", S.VolumeStepPercent == 10, () => ApplyVolumeStep(10))
+            });
+
+            AddOptionRow(Strings.Language, new (string, bool, Action)[]
+            {
+                (Strings.LanguageSystem, S.Language == AppLanguage.System, () => ApplyLanguage(AppLanguage.System)),
+                ("English", S.Language == AppLanguage.English, () => ApplyLanguage(AppLanguage.English)),
+                ("Русский", S.Language == AppLanguage.Russian, () => ApplyLanguage(AppLanguage.Russian))
+            });
+
+            AddDivider();
+
+            AddToggleRow("hotkeys", Strings.GlobalHotkeys, S.GlobalHotkeys, () =>
+            {
+                S.GlobalHotkeys = !S.GlobalHotkeys;
+                _bar.ApplySettingsUpdate(hotkeys: true);
+                RefreshSelf();
+            });
+
+            if (S.GlobalHotkeys)
+            {
+                y += P(3);
+                _labels.Add(new RowLabel(new Rectangle(pad, y, contentW, P(15)), Strings.HotkeysSectionTitle));
+                y += P(18);
+
+                void AddHotkeyRow(int id, string label, HotkeyBinding binding, Action<HotkeyBinding> onSet)
+                {
+                    int rowH = P(28);
+                    int pillW = P(154);
+                    int pillH = P(23);
+                    var rowR = new Rectangle(pad - P(6), y, contentW + P(12), rowH);
+                    var pillR = new Rectangle(pad + contentW - pillW, y + (rowH - pillH) / 2, pillW, pillH);
+                    _hotkeys.Add(new HotkeyHit(id, rowR, pillR, label, binding, onSet));
+                    y += rowH + P(2);
+                }
+
+                AddHotkeyRow(PlayerBar.HotkeyToggleFlyout, Strings.HotkeyFlyoutLabel, S.HotkeyFlyout, b => { S.HotkeyFlyout = b; _bar.ApplySettingsUpdate(hotkeys: true); RefreshSelf(); });
+                AddHotkeyRow(PlayerBar.HotkeyToggleLyrics, Strings.HotkeyLyricsLabel, S.HotkeyLyrics, b => { S.HotkeyLyrics = b; _bar.ApplySettingsUpdate(hotkeys: true); RefreshSelf(); });
+                AddHotkeyRow(PlayerBar.HotkeyVolUp, Strings.HotkeyVolUpLabel, S.HotkeyVolUp, b => { S.HotkeyVolUp = b; _bar.ApplySettingsUpdate(hotkeys: true); RefreshSelf(); });
+                AddHotkeyRow(PlayerBar.HotkeyVolDown, Strings.HotkeyVolDownLabel, S.HotkeyVolDown, b => { S.HotkeyVolDown = b; _bar.ApplySettingsUpdate(hotkeys: true); RefreshSelf(); });
+                y += P(4);
+            }
+
+            AddToggleRow("autostart", Strings.StartWithWindows, PlayerBar.IsAutostart(), () =>
+            {
+                PlayerBar.SetAutostart(!PlayerBar.IsAutostart());
+                RefreshSelf();
+            });
+
+            y += P(8);
+            int btnH = P(30);
+            float dlProg = _updateState == UpdateUiState.Downloading ? _updateProgressPct / 100f
+                : _updateState == UpdateUiState.Launching ? 1f : -1f;
+            _pills.Add(new PillHit(
+                new Rectangle(pad, y, contentW, btnH),
+                GetUpdateButtonLabel(),
+                Selected: _updateState == UpdateUiState.Available,
+                OnClick: HandleUpdateButtonClick,
+                IsDanger: false,
+                ProgressFill: dlProg));
+            y += btnH + P(6);
+
+            _pills.Add(new PillHit(new Rectangle(pad, y, contentW, btnH), Strings.ResetDefaults, Selected: false, OnClick: ResetAllSettings, IsDanger: true));
+            y += btnH + P(4);
+        }
+
+        int totalH = y + P(14);
         if (resizeForm || Size.Width != w || Size.Height != totalH)
             Size = new Size(w, totalH);
+    }
+
+    // ---------- 1-Click Appearance Presets ----------
+    bool IsPresetCrystalGlass() =>
+        S.Backdrop == BackdropMode.Glass && S.DynamicAccent && S.BlurredCoverBackdrop
+        && S.ShowVisualizer && S.VisualizerStyle == VisualizerStyle.AmbientPulse && !S.CompactFlyout;
+
+    bool IsPresetMinimal280() =>
+        S.Backdrop == BackdropMode.Mica && S.BarWidth == 280 && S.CompactFlyout
+        && !S.ShowVisualizer && !S.BlurredCoverBackdrop && !S.TaskbarLyrics;
+
+    bool IsPresetKaraoke() =>
+        S.Backdrop == BackdropMode.Acrylic && S.BarWidth == 440 && S.TaskbarLyrics
+        && S.ShowVisualizer && S.VisualizerStyle == VisualizerStyle.MirrorWave && !S.CompactFlyout;
+
+    void ApplyPresetCrystalGlass()
+    {
+        S.Backdrop = BackdropMode.Glass;
+        S.Theme = ThemeOverride.System;
+        S.DynamicAccent = true;
+        S.BlurredCoverBackdrop = true;
+        S.ShowVisualizer = true;
+        S.VisualizerStyle = VisualizerStyle.AmbientPulse;
+        S.CompactFlyout = false;
+        S.BarWidth = 360;
+        S.VerticalMargin = 5;
+        ApplyFullPresetRefresh();
+    }
+
+    void ApplyPresetMinimal280()
+    {
+        S.Backdrop = BackdropMode.Mica;
+        S.BarWidth = 280;
+        S.VerticalMargin = 4;
+        S.CompactFlyout = true;
+        S.ShowVisualizer = false;
+        S.BlurredCoverBackdrop = false;
+        S.TaskbarLyrics = false;
+        S.EnableMarquee = true;
+        ApplyFullPresetRefresh();
+    }
+
+    void ApplyPresetKaraoke()
+    {
+        S.Backdrop = BackdropMode.Acrylic;
+        S.BarWidth = 440;
+        S.VerticalMargin = 4;
+        S.TaskbarLyrics = true;
+        S.ShowVisualizer = true;
+        S.VisualizerStyle = VisualizerStyle.MirrorWave;
+        S.BlurredCoverBackdrop = true;
+        S.CompactFlyout = false;
+        S.DynamicAccent = true;
+        ApplyFullPresetRefresh();
+    }
+
+    void ApplyFullPresetRefresh()
+    {
+        _bar.ApplySettingsUpdate(
+            position: true,
+            theme: true,
+            backdrop: true,
+            accent: true,
+            notifyFlyout: true,
+            taskbarLyrics: true);
+        ApplyBackdrop();
+        RefreshSelf();
     }
 
     // ---------- Settings Apply Actions ----------
@@ -323,6 +874,7 @@ sealed class SettingsForm : Form
     {
         S.Backdrop = mode;
         _bar.ApplySettingsUpdate(backdrop: true, closeFlyout: true, notifyFlyout: true);
+        ApplyBackdrop();
         RefreshSelf();
     }
 
@@ -333,6 +885,13 @@ sealed class SettingsForm : Form
         RefreshSelf();
     }
 
+    void ApplyVisualizerStyle(VisualizerStyle style)
+    {
+        S.VisualizerStyle = style;
+        _bar.ApplySettingsUpdate(notifyFlyout: true);
+        RefreshSelf();
+    }
+
     void ApplyLanguage(AppLanguage language)
     {
         S.Language = language;
@@ -340,9 +899,27 @@ sealed class SettingsForm : Form
         RefreshSelf();
     }
 
+    void ResetAllSettings()
+    {
+        S.ResetToDefaults();
+        _bar.ApplySettingsUpdate(
+            position: true,
+            theme: true,
+            backdrop: true,
+            accent: true,
+            language: true,
+            resetMonitor: true,
+            notifyFlyout: true,
+            taskbarLyrics: true,
+            hotkeys: true);
+        ApplyBackdrop();
+        RefreshSelf();
+    }
+
     void RefreshSelf()
     {
-        RebuildLayout(resizeForm: false);
+        RebuildLayout(resizeForm: true);
+        EnsureAnimTimer();
         Invalidate();
     }
 
@@ -355,11 +932,23 @@ sealed class SettingsForm : Form
 
         Color accent = _bar.Accent, fg = _bar.Fg, fg2 = _bar.Fg2;
         bool light = _bar.Light;
+        bool crystalGlass = _backdropActive && S.Backdrop == BackdropMode.Glass;
 
-        // Subtle ambient top accent tint
-        var topTint = new Rectangle(0, 0, Width, P(96));
-        using (var lg = new LinearGradientBrush(topTint, Color.FromArgb(light ? 24 : 38, accent), Color.FromArgb(0, accent), 90f))
+        // Subtle ambient top accent wash + specular sheen (or crystal diagonal reflection in Glass mode)
+        var topTint = new Rectangle(0, 0, Width, P(120));
+        using (var lg = new LinearGradientBrush(topTint, Color.FromArgb(_backdropActive ? (light ? 24 : 34) : (light ? 30 : 46), accent), Color.FromArgb(0, accent), 90f))
             g.FillRectangle(lg, topTint);
+
+        if (crystalGlass)
+        {
+            ThemeAndGraphics.DrawCrystalGlassOverlay(g, new Rectangle(0, 0, Width, Height), light);
+        }
+        else
+        {
+            var sheen = new Rectangle(0, 0, Width, P(44));
+            using var lg = new LinearGradientBrush(sheen, Color.FromArgb(light ? 65 : 18, Color.White), Color.FromArgb(0, Color.White), 90f);
+            g.FillRectangle(lg, sheen);
+        }
 
         // Header badge + title + close button
         int pad = P(20);
@@ -369,104 +958,241 @@ sealed class SettingsForm : Form
         using (var bbg = new LinearGradientBrush(badge, accent, ThemeAndGraphics.Mix(accent, Color.Black, 0.28), 42f))
             g.FillPath(bbg, bp);
 
-        TextRenderer.DrawText(g, "\uE790", _fIcon, badge, Color.White,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        var centerFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
+        var leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+
+        ThemeAndGraphics.DrawText(g, "\uE790", _fIcon, badge, Color.White, centerFlags, _backdropActive, isLight: false);
 
         var titleRect = new Rectangle(badge.Right + P(10), 0, _closeBtnRect.Left - badge.Right - P(16), _headerRect.Height);
-        TextRenderer.DrawText(g, Strings.SettingsWindowTitle, _fTitle, titleRect, fg,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        ThemeAndGraphics.DrawText(g, Strings.SettingsWindowTitle, _fTitle, titleRect, fg, leftFlags, _backdropActive, light, dropShadow: true);
 
         if (_hoverClose)
         {
             using var cp = ThemeAndGraphics.RoundRect(_closeBtnRect, P(6));
-            using var cbr = new SolidBrush(Color.FromArgb(light ? 26 : 36, fg));
+            using var cbr = new SolidBrush(Color.FromArgb(light ? 28 : 38, fg));
             g.FillPath(cbr, cp);
         }
-        TextRenderer.DrawText(g, "\uE8BB", _fIcon, _closeBtnRect, _hoverClose ? fg : fg2,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        ThemeAndGraphics.DrawText(g, "\uE8BB", _fIcon, _closeBtnRect, _hoverClose ? fg : fg2, centerFlags, _backdropActive, light);
 
-        using (var sepPen = new Pen(Color.FromArgb(light ? 20 : 26, fg), 1f))
-            g.DrawLine(sepPen, pad, _headerRect.Bottom - 1, Width - pad, _headerRect.Bottom - 1);
+        // Segmented tab bar with smooth animated sliding indicator + Fluent icons
+        using (var trackPath = ThemeAndGraphics.RoundRect(_tabTrackRect, P(9)))
+        {
+            using var tbg = new SolidBrush(Color.FromArgb(crystalGlass ? (light ? 28 : 34) : (light ? 16 : 24), fg));
+            g.FillPath(tbg, trackPath);
+            using var tpen = new Pen(Color.FromArgb(light ? 28 : 36, Color.White), 1f);
+            g.DrawPath(tpen, trackPath);
+        }
+
+        int tabPad = P(3);
+        float singleW = (_tabTrackRect.Width - tabPad * 2) / 3f;
+        var indRect = new Rectangle(
+            (int)Math.Round(_tabTrackRect.X + tabPad + _tabAnimPos * singleW),
+            _tabTrackRect.Y + tabPad,
+            (int)Math.Round(singleW),
+            _tabTrackRect.Height - tabPad * 2);
+        using (var indPath = ThemeAndGraphics.RoundRect(indRect, P(7)))
+        {
+            using var ibr = new LinearGradientBrush(indRect,
+                Color.FromArgb(light ? 235 : 58, Color.White),
+                Color.FromArgb(light ? 200 : 32, Color.White), 90f);
+            g.FillPath(ibr, indPath);
+            using var ipen = new Pen(Color.FromArgb(light ? 120 : 145, accent), 1.1f);
+            g.DrawPath(ipen, indPath);
+
+            // Subtle accent glow pill along bottom edge of active tab
+            int barW = Math.Max(P(16), indRect.Width / 3);
+            var barR = new Rectangle(indRect.X + (indRect.Width - barW) / 2, indRect.Bottom - P(2.5f), barW, P(2));
+            using var abr = new SolidBrush(accent);
+            g.FillRectangle(abr, barR);
+        }
+
+        string[] tabLabels = { Strings.TabWidget, Strings.TabAppearance, Strings.TabControls };
+        string[] tabGlyphs = { "\uE74C", "\uE790", "\uE713" };
+        for (int i = 0; i < 3; i++)
+        {
+            bool sel = _activeTab == i;
+            bool hov = _hoverTab == i && !sel;
+            if (hov)
+            {
+                using var hp = ThemeAndGraphics.RoundRect(_tabRects[i], P(7));
+                using var hbr = new SolidBrush(Color.FromArgb(light ? 16 : 22, fg));
+                g.FillPath(hbr, hp);
+            }
+            var r = _tabRects[i];
+            int textW = ThemeAndGraphics.MeasureTextWidth(tabLabels[i], sel ? _fTab : _fPill, _backdropActive);
+            int iconW = P(15);
+            int gap = P(5);
+            int totalW = Math.Min(r.Width - P(6), iconW + gap + textW);
+            int sx = r.X + (r.Width - totalW) / 2;
+
+            Color icCol = sel ? accent : (hov ? fg : fg2);
+            Color tc = sel ? fg : (hov ? fg : fg2);
+            ThemeAndGraphics.DrawText(g, tabGlyphs[i], _fIcon, new Rectangle(sx, r.Y, iconW, r.Height), icCol, centerFlags, _backdropActive, light);
+            ThemeAndGraphics.DrawText(g, tabLabels[i], sel ? _fTab : _fPill, new Rectangle(sx + iconW + gap, r.Y, Math.Max(10, totalW - iconW - gap), r.Height), tc,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
+                _backdropActive, light);
+        }
 
         // Row labels
-        var leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         foreach (var lbl in _labels)
-            TextRenderer.DrawText(g, lbl.Text, _fLabel, lbl.Rect, fg2, leftFlags);
+            ThemeAndGraphics.DrawText(g, lbl.Text, _fLabel, lbl.Rect, fg2, leftFlags, _backdropActive, light);
 
         // Option pills
-        var centerFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
+        var pillCenterFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         for (int i = 0; i < _pills.Count; i++)
         {
             var pill = _pills[i];
             bool hover = _hoverPill == i;
             using var path = ThemeAndGraphics.RoundRect(pill.Rect, P(7));
 
+            if (pill.IsDanger)
+            {
+                Color dangerCol = light ? Color.FromArgb(196, 43, 28) : Color.FromArgb(255, 118, 110);
+                using (var br = new SolidBrush(Color.FromArgb(hover ? 36 : 16, dangerCol)))
+                    g.FillPath(br, path);
+                using (var borderP = new Pen(Color.FromArgb(hover ? 130 : 65, dangerCol), 1f))
+                    g.DrawPath(borderP, path);
+                ThemeAndGraphics.DrawText(g, pill.Label, _fPill, pill.Rect, dangerCol, pillCenterFlags, _backdropActive, light);
+                continue;
+            }
+
             Color fill = pill.Selected
                 ? accent
                 : hover
-                    ? Color.FromArgb(light ? 26 : 36, fg)
-                    : Color.FromArgb(light ? 13 : 18, fg);
+                    ? Color.FromArgb(light ? 28 : 38, fg)
+                    : Color.FromArgb(light ? 14 : 20, fg);
             using (var br = new SolidBrush(fill))
                 g.FillPath(br, path);
 
+            if (pill.ProgressFill >= 0f)
+            {
+                int fw = Math.Clamp((int)Math.Round(pill.Rect.Width * pill.ProgressFill), 0, pill.Rect.Width);
+                if (fw > 2)
+                {
+                    var progRect = new Rectangle(pill.Rect.X, pill.Rect.Y, fw, pill.Rect.Height);
+                    using var pPath = ThemeAndGraphics.RoundRect(progRect, P(7));
+                    using var pBr = new SolidBrush(Color.FromArgb(light ? 75 : 95, accent));
+                    g.FillPath(pBr, pPath);
+                }
+            }
+
             if (!pill.Selected)
             {
-                using var borderP = new Pen(Color.FromArgb(light ? 24 : 28, fg), 1f);
+                using var borderP = new Pen(Color.FromArgb(light ? 26 : 32, fg), 1f);
                 g.DrawPath(borderP, path);
             }
 
             Color txtCol = pill.Selected
                 ? (accent.GetBrightness() > 0.62f ? Color.FromArgb(24, 24, 24) : Color.White)
                 : fg;
-            TextRenderer.DrawText(g, pill.Label, _fPill, pill.Rect, txtCol, centerFlags);
+            ThemeAndGraphics.DrawText(g, pill.Label, _fPill, pill.Rect, txtCol, pillCenterFlags, _backdropActive, pill.Selected ? accent.GetBrightness() > 0.62f : light);
         }
 
         // Divider
-        using (var divPen = new Pen(Color.FromArgb(light ? 22 : 28, fg), 1f))
+        if (!_dividerRect.IsEmpty)
+        {
+            using var divPen = new Pen(Color.FromArgb(light ? 22 : 28, fg), 1f);
             g.DrawLine(divPen, _dividerRect.Left, _dividerRect.Top, _dividerRect.Right, _dividerRect.Top);
+        }
 
-        // Toggle rows
+        // Toggle rows with smooth 60 FPS animated switch knobs
         for (int i = 0; i < _toggles.Count; i++)
         {
             var t = _toggles[i];
             if (_hoverToggle == i)
             {
                 using var hp = ThemeAndGraphics.RoundRect(t.RowRect, P(7));
-                using var hbr = new SolidBrush(Color.FromArgb(light ? 14 : 18, fg));
+                using var hbr = new SolidBrush(Color.FromArgb(light ? 16 : 20, fg));
                 g.FillPath(hbr, hp);
             }
 
             var lblRect = new Rectangle(t.RowRect.X + P(6), t.RowRect.Y, t.SwitchRect.Left - t.RowRect.X - P(14), t.RowRect.Height);
-            TextRenderer.DrawText(g, t.Label, _fPill, lblRect, fg, leftFlags);
+            ThemeAndGraphics.DrawText(g, t.Label, _fPill, lblRect, fg, leftFlags, _backdropActive, light);
 
-            // Fluent toggle switch pill
+            float anim = Math.Clamp(_toggleAnim.TryGetValue(t.Key, out var av) ? av : (t.Value ? 1f : 0f), 0f, 1f);
             using var swPath = ThemeAndGraphics.RoundRect(t.SwitchRect, t.SwitchRect.Height / 2);
-            if (t.Value)
-            {
-                using var br = new SolidBrush(accent);
+
+            Color offBg = Color.FromArgb(light ? 24 : 30, fg);
+            using (var br = new SolidBrush(offBg))
                 g.FillPath(br, swPath);
+
+            if (anim > 0.02f)
+            {
+                using var onBr = new SolidBrush(Color.FromArgb((int)Math.Round(255 * anim), accent));
+                g.FillPath(onBr, swPath);
             }
-            else
+
+            if (anim < 0.98f)
             {
-                using var br = new SolidBrush(Color.FromArgb(light ? 22 : 28, fg));
-                g.FillPath(br, swPath);
-                using var pen = new Pen(Color.FromArgb(light ? 75 : 95, fg2), 1.2f);
+                int ba = (int)Math.Round((light ? 75 : 95) * (1f - anim));
+                using var pen = new Pen(Color.FromArgb(ba, fg2), 1.2f);
                 g.DrawPath(pen, swPath);
             }
 
             int knob = t.SwitchRect.Height - P(6);
-            int kx = t.Value ? (t.SwitchRect.Right - knob - P(3)) : (t.SwitchRect.X + P(3));
-            int ky = t.SwitchRect.Y + (t.SwitchRect.Height - knob) / 2;
-            Color knobCol = t.Value
-                ? (accent.GetBrightness() > 0.62f ? Color.FromArgb(24, 24, 24) : Color.White)
-                : (light ? Color.FromArgb(95, 95, 102) : Color.FromArgb(215, 215, 222));
+            float minX = t.SwitchRect.X + P(3);
+            float maxX = t.SwitchRect.Right - knob - P(3);
+            float kx = minX + (maxX - minX) * anim;
+            float ky = t.SwitchRect.Y + (t.SwitchRect.Height - knob) / 2f;
+
+            Color onKnob = accent.GetBrightness() > 0.62f ? Color.FromArgb(24, 24, 24) : Color.White;
+            Color offKnob = light ? Color.FromArgb(95, 95, 102) : Color.FromArgb(215, 215, 222);
+            Color knobCol = ThemeAndGraphics.Mix(offKnob, onKnob, anim);
             using (var kbr = new SolidBrush(knobCol))
                 g.FillEllipse(kbr, kx, ky, knob, knob);
         }
 
-        // Outer crisp border
-        using var outerPen = new Pen(_bar.BorderCol, 1f);
-        g.DrawRectangle(outerPen, 0, 0, Width - 1, Height - 1);
+        // Interactive hotkey binding rows
+        for (int i = 0; i < _hotkeys.Count; i++)
+        {
+            var hk = _hotkeys[i];
+            bool rec = _recordingHotkeyId == hk.Id;
+            bool hov = _hoverHotkey == i;
+            bool conflict = !rec && _bar.IsHotkeyConflict(hk.Id);
+
+            if (hov || rec)
+            {
+                using var hp = ThemeAndGraphics.RoundRect(hk.RowRect, P(7));
+                using var hbr = new SolidBrush(Color.FromArgb(rec ? (light ? 26 : 36) : (light ? 14 : 18), rec ? accent : fg));
+                g.FillPath(hbr, hp);
+            }
+
+            var lblRect = new Rectangle(hk.RowRect.X + P(6), hk.RowRect.Y, hk.PillRect.Left - hk.RowRect.X - P(12), hk.RowRect.Height);
+            ThemeAndGraphics.DrawText(g, hk.Label, _fPill, lblRect, fg, leftFlags, _backdropActive, light);
+
+            using var pp = ThemeAndGraphics.RoundRect(hk.PillRect, P(6));
+            Color warnCol = light ? Color.FromArgb(200, 95, 20) : Color.FromArgb(255, 170, 90);
+            Color pillBg = rec
+                ? Color.FromArgb(light ? 44 : 62, accent)
+                : conflict
+                    ? Color.FromArgb(light ? 28 : 38, warnCol)
+                    : Color.FromArgb(hov ? (light ? 28 : 38) : (light ? 14 : 20), fg);
+            using (var pbr = new SolidBrush(pillBg))
+                g.FillPath(pbr, pp);
+
+            Color pillBorder = rec
+                ? accent
+                : conflict
+                    ? Color.FromArgb(170, warnCol)
+                    : Color.FromArgb(hov ? (light ? 55 : 70) : (light ? 26 : 34), fg);
+            using (var ppen = new Pen(pillBorder, rec ? 1.3f : 1f))
+                g.DrawPath(ppen, pp);
+
+            string pillTxt = rec
+                ? Strings.HotkeyPressKeys
+                : conflict
+                    ? $"{hk.Binding.FormatDisplay()} · {Strings.HotkeyConflict}"
+                    : hk.Binding.FormatDisplay();
+            Color txtCol = rec
+                ? (light ? accent : ThemeAndGraphics.Mix(accent, Color.White, 0.45))
+                : conflict
+                    ? warnCol
+                    : hk.Binding.IsEnabled ? fg : fg2;
+            ThemeAndGraphics.DrawText(g, pillTxt, _fLabel, hk.PillRect, txtCol, pillCenterFlags, _backdropActive, light);
+        }
+
+        // Crisp 1px translucent gradient glassmorphism border (double-beveled in Crystal Glass mode)
+        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), accent, light, crystalGlass);
     }
 
     // ---------- Mouse Interaction ----------
@@ -494,24 +1220,36 @@ sealed class SettingsForm : Form
             return;
         }
 
-        int hp = -1, ht = -1;
+        int hTab = -1, hp = -1, ht = -1, hhk = -1;
         bool hc = _closeBtnRect.Contains(e.Location);
         if (!hc)
         {
-            for (int i = 0; i < _pills.Count; i++)
-                if (_pills[i].Rect.Contains(e.Location)) { hp = i; break; }
-            if (hp < 0)
+            for (int i = 0; i < 3; i++)
+                if (_tabRects[i].Contains(e.Location)) { hTab = i; break; }
+            if (hTab < 0)
+            {
+                for (int i = 0; i < _pills.Count; i++)
+                    if (_pills[i].Rect.Contains(e.Location)) { hp = i; break; }
+            }
+            if (hTab < 0 && hp < 0)
             {
                 for (int i = 0; i < _toggles.Count; i++)
                     if (_toggles[i].RowRect.Contains(e.Location)) { ht = i; break; }
             }
+            if (hTab < 0 && hp < 0 && ht < 0)
+            {
+                for (int i = 0; i < _hotkeys.Count; i++)
+                    if (_hotkeys[i].RowRect.Contains(e.Location)) { hhk = i; break; }
+            }
         }
 
-        Cursor = (hc || hp >= 0 || ht >= 0) ? Cursors.Hand : Cursors.Default;
-        if (hp != _hoverPill || ht != _hoverToggle || hc != _hoverClose)
+        Cursor = (hc || hTab >= 0 || hp >= 0 || ht >= 0 || hhk >= 0) ? Cursors.Hand : Cursors.Default;
+        if (hTab != _hoverTab || hp != _hoverPill || ht != _hoverToggle || hhk != _hoverHotkey || hc != _hoverClose)
         {
+            _hoverTab = hTab;
             _hoverPill = hp;
             _hoverToggle = ht;
+            _hoverHotkey = hhk;
             _hoverClose = hc;
             Invalidate();
         }
@@ -520,10 +1258,12 @@ sealed class SettingsForm : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_hoverPill != -1 || _hoverToggle != -1 || _hoverClose)
+        if (_hoverTab != -1 || _hoverPill != -1 || _hoverToggle != -1 || _hoverHotkey != -1 || _hoverClose)
         {
+            _hoverTab = -1;
             _hoverPill = -1;
             _hoverToggle = -1;
+            _hoverHotkey = -1;
             _hoverClose = false;
             Invalidate();
         }
@@ -545,6 +1285,38 @@ sealed class SettingsForm : Form
         {
             Close();
             return;
+        }
+
+        for (int i = 0; i < _hotkeys.Count; i++)
+        {
+            if (_hotkeys[i].RowRect.Contains(e.Location))
+            {
+                if (_recordingHotkeyId == _hotkeys[i].Id)
+                {
+                    StopHotkeyRecording();
+                    Invalidate();
+                }
+                else
+                {
+                    StartHotkeyRecording(_hotkeys[i].Id);
+                }
+                return;
+            }
+        }
+
+        if (_recordingHotkeyId != 0)
+        {
+            StopHotkeyRecording();
+            Invalidate();
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            if (_tabRects[i].Contains(e.Location))
+            {
+                SelectTab(i);
+                return;
+            }
         }
 
         for (int i = 0; i < _pills.Count; i++)
@@ -570,7 +1342,10 @@ sealed class SettingsForm : Form
     {
         if (disposing)
         {
+            _animTimer.Stop();
+            _animTimer.Dispose();
             _fTitle.Dispose();
+            _fTab.Dispose();
             _fLabel.Dispose();
             _fPill.Dispose();
             _fIcon.Dispose();

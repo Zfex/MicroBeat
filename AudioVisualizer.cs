@@ -1,15 +1,18 @@
+using System.Runtime.InteropServices;
 using NAudio.Wave;
 
 namespace TaskbarPlayer;
 
 /// <summary>
 /// Lightweight real-time WASAPI loopback FFT spectrum analyzer.
-/// Starts, stops, and disposes WASAPI capture strictly on background threads so the UI thread never blocks.
+/// Runs capture, float-Span mixing, and precomputed-table float FFT entirely off the UI thread,
+/// publishing 20 normalized band levels lock-free so the UI thread never blocks or computes FFT.
 /// </summary>
 sealed class AudioVisualizer : IDisposable
 {
     public const int BandCount = 20;
     const int FftSize = 512;
+    const int FftBits = 9; // log2(512)
 
     readonly object _stateLock = new();
     WasapiLoopbackCapture? _capture;
@@ -18,15 +21,29 @@ sealed class AudioVisualizer : IDisposable
     volatile bool _running;
     volatile bool _disposed;
 
+    // Audio-thread-owned ring buffer & FFT scratch (only touched inside OnDataAvailable)
     readonly float[] _ring = new float[FftSize];
     int _ringPos;
-    readonly object _ringLock = new();
+    long _lastFftTick;
+    long _lastAudioTick;
 
-    readonly double[] _re = new double[FftSize];
-    readonly double[] _im = new double[FftSize];
-    readonly double[] _window = new double[FftSize];
+    readonly float[] _re = new float[FftSize];
+    readonly float[] _im = new float[FftSize];
+    readonly float[] _window = new float[FftSize];
+    readonly int[] _bitRev = new int[FftSize];
+    readonly float[] _stageCos = new float[FftBits];
+    readonly float[] _stageSin = new float[FftBits];
     readonly int[] _binLo = new int[BandCount];
     readonly int[] _binHi = new int[BandCount];
+    readonly float[] _bandBoost = new float[BandCount];
+
+    // Lock-free double buffer of raw band levels written on audio thread, read on UI thread
+    readonly float[] _pubA = new float[BandCount];
+    readonly float[] _pubB = new float[BandCount];
+    float[] _latestLevels;
+    bool _writeToA = true;
+
+    // UI-thread-owned smoothed bands & peak hold
     readonly float[] _bands = new float[BandCount];
     readonly float[] _peaks = new float[BandCount];
 
@@ -34,8 +51,29 @@ sealed class AudioVisualizer : IDisposable
 
     public AudioVisualizer()
     {
+        _latestLevels = _pubA;
+
         for (int i = 0; i < FftSize; i++)
-            _window[i] = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (FftSize - 1)));
+        {
+            _window[i] = 0.5f * (1f - MathF.Cos(2f * MathF.PI * i / (FftSize - 1)));
+
+            int rev = 0;
+            int x = i;
+            for (int b = 0; b < FftBits; b++)
+            {
+                rev = (rev << 1) | (x & 1);
+                x >>= 1;
+            }
+            _bitRev[i] = rev;
+        }
+
+        for (int s = 0; s < FftBits; s++)
+        {
+            int len = 1 << (s + 1);
+            float ang = -2f * MathF.PI / len;
+            _stageCos[s] = MathF.Cos(ang);
+            _stageSin[s] = MathF.Sin(ang);
+        }
 
         int half = FftSize / 2;
         for (int b = 0; b < BandCount; b++)
@@ -46,6 +84,7 @@ sealed class AudioVisualizer : IDisposable
             int hi = Math.Clamp((int)Math.Ceiling(f1), lo + 1, half);
             _binLo[b] = lo;
             _binHi[b] = hi;
+            _bandBoost[b] = 18f * (1f + b * 0.08f);
         }
     }
 
@@ -171,36 +210,135 @@ sealed class AudioVisualizer : IDisposable
         if (!_running || e.BytesRecorded <= 0 || sender is not WasapiLoopbackCapture cap) return;
         var fmt = cap.WaveFormat;
         int channels = Math.Max(1, fmt.Channels);
-        int bytesPerSample = fmt.BitsPerSample / 8;
-        if (bytesPerSample != 4) return; // WASAPI loopback is IEEE float 32-bit
+        if (fmt.BitsPerSample != 32) return; // WASAPI loopback is IEEE float 32-bit
 
-        int frameBytes = channels * 4;
-        int frames = e.BytesRecorded / frameBytes;
+        var samples = MemoryMarshal.Cast<byte, float>(e.Buffer.AsSpan(0, e.BytesRecorded));
+        int frames = samples.Length / channels;
+        if (frames <= 0) return;
 
-        lock (_ringLock)
+        int pos = _ringPos;
+        const int Mask = FftSize - 1;
+        if (channels == 2)
         {
             for (int f = 0; f < frames; f++)
             {
-                int offset = f * frameBytes;
-                float mono = 0;
+                int off = f << 1;
+                _ring[pos] = (samples[off] + samples[off + 1]) * 0.5f;
+                pos = (pos + 1) & Mask;
+            }
+        }
+        else if (channels == 1)
+        {
+            for (int f = 0; f < frames; f++)
+            {
+                _ring[pos] = samples[f];
+                pos = (pos + 1) & Mask;
+            }
+        }
+        else
+        {
+            float invCh = 1f / channels;
+            for (int f = 0; f < frames; f++)
+            {
+                int off = f * channels;
+                float sum = 0f;
                 for (int c = 0; c < channels; c++)
-                    mono += BitConverter.ToSingle(e.Buffer, offset + c * 4);
-                mono /= channels;
-                _ring[_ringPos] = mono;
-                _ringPos = (_ringPos + 1) & (FftSize - 1);
+                    sum += samples[off + c];
+                _ring[pos] = sum * invCh;
+                pos = (pos + 1) & Mask;
+            }
+        }
+        _ringPos = pos;
+
+        long now = Environment.TickCount64;
+        Volatile.Write(ref _lastAudioTick, now);
+
+        // Compute FFT at most ~45 Hz on the audio callback thread (leaves UI thread 100% free of DSP)
+        if (now - _lastFftTick >= 22)
+        {
+            _lastFftTick = now;
+            ComputeAndPublishBands(pos);
+        }
+    }
+
+    void ComputeAndPublishBands(int ringStart)
+    {
+        const int Mask = FftSize - 1;
+        for (int i = 0; i < FftSize; i++)
+        {
+            int dst = _bitRev[i];
+            _re[dst] = _ring[(ringStart + i) & Mask] * _window[i];
+            _im[dst] = 0f;
+        }
+
+        FftPreReversed(_re, _im);
+
+        float[] outBuf = _writeToA ? _pubA : _pubB;
+        _writeToA = !_writeToA;
+
+        const float InvNorm = 1f / (FftSize * 0.25f);
+        for (int b = 0; b < BandCount; b++)
+        {
+            int lo = _binLo[b];
+            int hi = _binHi[b];
+
+            float magSq = 0f;
+            for (int k = lo; k < hi; k++)
+            {
+                float m2 = _re[k] * _re[k] + _im[k] * _im[k];
+                if (m2 > magSq) magSq = m2;
+            }
+
+            float mag = MathF.Sqrt(magSq) * InvNorm;
+            float level = Math.Clamp(MathF.Log10(1f + mag * _bandBoost[b]) * 1.15f, 0f, 1f);
+            outBuf[b] = level;
+        }
+
+        Volatile.Write(ref _latestLevels, outBuf);
+    }
+
+    void FftPreReversed(float[] re, float[] im)
+    {
+        for (int s = 0; s < FftBits; s++)
+        {
+            int len = 1 << (s + 1);
+            int half = len >> 1;
+            float wlenRe = _stageCos[s];
+            float wlenIm = _stageSin[s];
+
+            for (int i = 0; i < FftSize; i += len)
+            {
+                float wRe = 1f, wIm = 0f;
+                for (int j = 0; j < half; j++)
+                {
+                    int u = i + j;
+                    int v = u + half;
+                    float rv = re[v];
+                    float iv = im[v];
+                    float vRe = rv * wRe - iv * wIm;
+                    float vIm = rv * wIm + iv * wRe;
+                    re[v] = re[u] - vRe;
+                    im[v] = im[u] - vIm;
+                    re[u] += vRe;
+                    im[u] += vIm;
+                    float nextRe = wRe * wlenRe - wIm * wlenIm;
+                    wIm = wRe * wlenIm + wIm * wlenRe;
+                    wRe = nextRe;
+                }
             }
         }
     }
 
     /// <summary>
-    /// Updates and copies smoothed normalized spectrum levels (0..1) and optional peak-hold levels.
+    /// Lock-free UI-thread read of the latest background-computed spectrum levels with smooth attack/decay and peak hold.
     /// </summary>
     public void Sample(float[] target, float[]? targetPeaks, bool active)
     {
         int n = Math.Min(target.Length, BandCount);
         int pn = targetPeaks != null ? Math.Min(targetPeaks.Length, n) : 0;
 
-        if (!active || !_running)
+        bool fresh = active && _running && (Environment.TickCount64 - Volatile.Read(ref _lastAudioTick) < 250);
+        if (!fresh)
         {
             for (int i = 0; i < n; i++)
             {
@@ -214,36 +352,10 @@ sealed class AudioVisualizer : IDisposable
             return;
         }
 
-        lock (_ringLock)
-        {
-            int idx = _ringPos;
-            for (int i = 0; i < FftSize; i++)
-            {
-                _re[i] = _ring[idx] * _window[i];
-                _im[i] = 0;
-                idx = (idx + 1) & (FftSize - 1);
-            }
-        }
-
-        Fft(_re, _im);
-
+        float[] raw = Volatile.Read(ref _latestLevels);
         for (int b = 0; b < n; b++)
         {
-            int lo = _binLo[b];
-            int hi = _binHi[b];
-
-            double mag = 0;
-            for (int k = lo; k < hi; k++)
-            {
-                double m = Math.Sqrt(_re[k] * _re[k] + _im[k] * _im[k]) / (FftSize * 0.25);
-                if (m > mag) mag = m;
-            }
-
-            // Perceptual log scaling + gentle treble boost
-            double boost = 1.0 + b * 0.08;
-            float level = (float)Math.Clamp(Math.Log10(1.0 + mag * 18.0 * boost) * 1.15, 0.0, 1.0);
-
-            // Smooth fast attack, graceful decay
+            float level = raw[b];
             if (level > _bands[b])
                 _bands[b] = _bands[b] * 0.35f + level * 0.65f;
             else
@@ -252,46 +364,6 @@ sealed class AudioVisualizer : IDisposable
             _peaks[b] = Math.Max(_peaks[b] * 0.94f, _bands[b]);
             target[b] = _bands[b];
             if (b < pn) targetPeaks![b] = _peaks[b];
-        }
-    }
-
-    static void Fft(double[] re, double[] im)
-    {
-        int n = re.Length;
-        for (int i = 1, j = 0; i < n; i++)
-        {
-            int bit = n >> 1;
-            for (; (j & bit) != 0; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j)
-            {
-                (re[i], re[j]) = (re[j], re[i]);
-                (im[i], im[j]) = (im[j], im[i]);
-            }
-        }
-
-        for (int len = 2; len <= n; len <<= 1)
-        {
-            double ang = -2.0 * Math.PI / len;
-            double wlenRe = Math.Cos(ang), wlenIm = Math.Sin(ang);
-            for (int i = 0; i < n; i += len)
-            {
-                double wRe = 1, wIm = 0;
-                int half = len >> 1;
-                for (int j = 0; j < half; j++)
-                {
-                    int u = i + j, v = u + half;
-                    double vRe = re[v] * wRe - im[v] * wIm;
-                    double vIm = re[v] * wIm + im[v] * wRe;
-                    re[v] = re[u] - vRe;
-                    im[v] = im[u] - vIm;
-                    re[u] += vRe;
-                    im[u] += vIm;
-                    double nextRe = wRe * wlenRe - wIm * wlenIm;
-                    wIm = wRe * wlenIm + wIm * wlenRe;
-                    wRe = nextRe;
-                }
-            }
         }
     }
 

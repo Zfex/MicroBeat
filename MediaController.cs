@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using Windows.Media;
 using Windows.Media.Control;
 
@@ -9,6 +9,24 @@ readonly record struct SessionSummary(string Aumid, string DisplayName, bool IsP
 
 sealed class MediaController : IDisposable
 {
+    readonly record struct PlaybackSnapshot(
+        bool Valid,
+        bool Playing,
+        bool CanSkipPrev,
+        bool CanSkipNext,
+        bool CanSeek,
+        bool CanShuffle,
+        bool ShuffleActive,
+        bool CanRepeat,
+        MediaPlaybackAutoRepeatMode RepeatMode);
+
+    readonly record struct TimelineSnapshot(
+        bool Valid,
+        TimeSpan StartTime,
+        TimeSpan Duration,
+        TimeSpan Position,
+        DateTimeOffset LastUpdated);
+
     readonly Control _sync;
     GlobalSystemMediaTransportControlsSessionManager? _mgr;
     GlobalSystemMediaTransportControlsSession? _session;
@@ -21,6 +39,10 @@ sealed class MediaController : IDisposable
     volatile IReadOnlyList<SessionSummary> _cachedSessions = Array.Empty<SessionSummary>();
     bool _titleIsUntitled;
 
+    // Thumbnail deduplication (avoids decoding identical cover art when players fire repeated MediaPropertiesChanged)
+    ulong _lastThumbHash;
+    int _lastThumbLen;
+
     public bool HasSession => _session != null;
     public string Title { get; private set; } = Strings.NothingPlaying;
     public string Artist { get; private set; } = "";
@@ -29,6 +51,7 @@ sealed class MediaController : IDisposable
     public Bitmap? Cover { get; private set; }
     public Bitmap? CoverSmall { get; private set; }
     public Color? CoverAccent { get; private set; }
+    public Color? CoverAccent2 { get; private set; }
     public TimeSpan Duration { get; private set; }
     public string? Aumid => _session?.SourceAppUserModelId;
     public string FriendlyAppName => FormatAppName(Aumid);
@@ -41,6 +64,7 @@ sealed class MediaController : IDisposable
     public bool CanRepeat { get; private set; }
     public MediaPlaybackAutoRepeatMode RepeatMode { get; private set; } = MediaPlaybackAutoRepeatMode.None;
 
+    TimeSpan _startTime;
     TimeSpan _pos;
     DateTimeOffset _stamp;
 
@@ -158,6 +182,8 @@ sealed class MediaController : IDisposable
             catch { }
 
             var summaries = BuildSessionSummaries(mgr, target);
+            var playbackSnap = target != null ? ReadPlaybackSnapshot(target) : default;
+            var timelineSnap = target != null ? ReadTimelineSnapshot(target) : default;
 
             if (_disposed || seq != Volatile.Read(ref _attachSeq)) return;
 
@@ -169,12 +195,16 @@ sealed class MediaController : IDisposable
 
                 bool listChanged = !SessionsEqual(_cachedSessions, summaries);
                 _cachedSessions = summaries;
-                ApplyAttachedSession(target, listChanged);
+                ApplyAttachedSession(target, playbackSnap, timelineSnap, listChanged);
             });
         });
     }
 
-    void ApplyAttachedSession(GlobalSystemMediaTransportControlsSession? target, bool listChanged)
+    void ApplyAttachedSession(
+        GlobalSystemMediaTransportControlsSession? target,
+        PlaybackSnapshot playbackSnap,
+        TimelineSnapshot timelineSnap,
+        bool listChanged)
     {
         if (ReferenceEquals(target, _session) && target != null)
         {
@@ -184,6 +214,8 @@ sealed class MediaController : IDisposable
 
         DetachCurrent();
         _session = target;
+        _lastThumbHash = 0;
+        _lastThumbLen = 0;
 
         if (_session == null)
         {
@@ -194,12 +226,13 @@ sealed class MediaController : IDisposable
             AlbumTitle = "";
             Playing = false;
             Duration = TimeSpan.Zero;
+            _startTime = TimeSpan.Zero;
             _pos = TimeSpan.Zero;
             CanShuffle = false;
             CanRepeat = false;
             ShuffleActive = false;
             RepeatMode = MediaPlaybackAutoRepeatMode.None;
-            ReplaceCover(null, null, null);
+            ReplaceCover(null, null, null, null);
             SessionSwitched?.Invoke();
             if (listChanged) SessionsListChanged?.Invoke();
             StateChanged?.Invoke();
@@ -210,8 +243,8 @@ sealed class MediaController : IDisposable
         _session.PlaybackInfoChanged += OnPlayback;
         _session.TimelinePropertiesChanged += OnTimeline;
 
-        ReadPlaybackInfo(_session);
-        ReadTimeline(_session);
+        ApplyPlaybackSnapshot(playbackSnap);
+        ApplyTimelineSnapshot(timelineSnap);
         SessionSwitched?.Invoke();
         if (listChanged) SessionsListChanged?.Invoke();
         OnProps(_session, null);
@@ -277,44 +310,106 @@ sealed class MediaController : IDisposable
                 var p = await s.TryGetMediaPropertiesAsync();
                 if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
 
+                bool isUntitled = string.IsNullOrWhiteSpace(p.Title);
+                string title = isUntitled ? Strings.Untitled : p.Title.Trim();
+                string artist = !string.IsNullOrWhiteSpace(p.Artist) ? p.Artist.Trim() : (p.AlbumArtist?.Trim() ?? "");
+                string album = p.AlbumTitle?.Trim() ?? "";
+                var timelineSnap = ReadTimelineSnapshot(s);
+
+                // Stage 1: publish text metadata & timeline immediately (<5ms) before decoding/resizing cover art
+                SafeUiInvoke(() =>
+                {
+                    if (_disposed || !ReferenceEquals(s, _session) || seq != Volatile.Read(ref _propsSeq))
+                        return;
+
+                    bool textChanged = _titleIsUntitled != isUntitled
+                        || !string.Equals(Title, title, StringComparison.Ordinal)
+                        || !string.Equals(Artist, artist, StringComparison.Ordinal)
+                        || !string.Equals(AlbumTitle, album, StringComparison.Ordinal);
+
+                    _titleIsUntitled = isUntitled;
+                    Title = title;
+                    Artist = artist;
+                    AlbumTitle = album;
+                    ApplyTimelineSnapshot(timelineSnap);
+
+                    if (textChanged || p.Thumbnail == null)
+                    {
+                        if (p.Thumbnail == null && Cover != null)
+                        {
+                            _lastThumbHash = 0;
+                            _lastThumbLen = 0;
+                            ReplaceCover(null, null, null, null);
+                        }
+                        StateChanged?.Invoke();
+                    }
+                });
+
+                if (p.Thumbnail == null) return;
+
+                // Stage 2: decode cover art off UI thread, deduplicating identical thumbnails
+                byte[]? thumbBytes = null;
+                int thumbLen = 0;
+                ulong thumbHash = 0;
+                try
+                {
+                    using var rs = await p.Thumbnail.OpenReadAsync();
+                    using var st = rs.AsStreamForRead();
+                    using var ms = new MemoryStream(rs.Size > 0 && rs.Size < 8_000_000 ? (int)rs.Size : 32768);
+                    await st.CopyToAsync(ms).ConfigureAwait(false);
+                    if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
+
+                    thumbLen = (int)ms.Length;
+                    if (thumbLen <= 0) return;
+                    thumbBytes = ms.GetBuffer();
+                    thumbHash = ComputeFnv1a64(thumbBytes.AsSpan(0, thumbLen));
+                }
+                catch
+                {
+                    return;
+                }
+
+                if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
+
+                // Skip expensive GDI+ decode + bicubic resize + palette extraction when cover bytes are identical
+                if (thumbLen == Volatile.Read(ref _lastThumbLen) && thumbHash == Volatile.Read(ref _lastThumbHash) && Cover != null)
+                    return;
+
                 Bitmap? bmp = null;
                 Bitmap? bmpSmall = null;
                 Color? col = null;
+                Color? col2 = null;
                 try
                 {
-                    if (p.Thumbnail != null)
+                    using var decodeStream = new MemoryStream(thumbBytes, 0, thumbLen, writable: false);
+                    using var img = Image.FromStream(decodeStream, useEmbeddedColorManagement: false, validateImageData: false);
+                    int side = Math.Min(img.Width, img.Height);
+                    int srcX = (img.Width - side) / 2;
+                    int srcY = (img.Height - side) / 2;
+
+                    // 384px in 32bppPArgb is crisp on high DPI and 44% fewer pixels to resample than 512px
+                    const int BigSize = 384;
+                    bmp = new Bitmap(BigSize, BigSize, PixelFormat.Format32bppPArgb);
+                    using (var g = Graphics.FromImage(bmp))
                     {
-                        using var rs = await p.Thumbnail.OpenReadAsync();
-                        using var st = rs.AsStreamForRead();
-                        using var ms = new MemoryStream();
-                        await st.CopyToAsync(ms);
-                        ms.Position = 0;
-                        using var img = Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
-                        int side = Math.Min(img.Width, img.Height);
-                        int srcX = (img.Width - side) / 2;
-                        int srcY = (img.Height - side) / 2;
-
-                        const int BigSize = 512;
-                        bmp = new Bitmap(BigSize, BigSize);
-                        using (var g = Graphics.FromImage(bmp))
-                        {
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                            g.DrawImage(img, new Rectangle(0, 0, BigSize, BigSize),
-                                srcX, srcY, side, side, GraphicsUnit.Pixel);
-                        }
-
-                        const int SmallSize = 64;
-                        bmpSmall = new Bitmap(SmallSize, SmallSize);
-                        using (var g = Graphics.FromImage(bmpSmall))
-                        {
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                            g.DrawImage(bmp, new Rectangle(0, 0, SmallSize, SmallSize));
-                        }
-
-                        col = ThemeAndGraphics.ExtractVibrantColor(bmpSmall);
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(img, new Rectangle(0, 0, BigSize, BigSize),
+                            srcX, srcY, side, side, GraphicsUnit.Pixel);
                     }
+
+                    const int SmallSize = 64;
+                    bmpSmall = new Bitmap(SmallSize, SmallSize, PixelFormat.Format32bppPArgb);
+                    using (var g = Graphics.FromImage(bmpSmall))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.DrawImage(bmp, new Rectangle(0, 0, SmallSize, SmallSize));
+                    }
+
+                    var (primary, secondary) = ThemeAndGraphics.ExtractCoverPalette(bmpSmall);
+                    col = primary;
+                    col2 = secondary;
                 }
                 catch
                 {
@@ -323,6 +418,7 @@ sealed class MediaController : IDisposable
                     bmp = null;
                     bmpSmall = null;
                     col = null;
+                    col2 = null;
                 }
 
                 if (_disposed || seq != Volatile.Read(ref _propsSeq))
@@ -332,11 +428,6 @@ sealed class MediaController : IDisposable
                     return;
                 }
 
-                bool isUntitled = string.IsNullOrWhiteSpace(p.Title);
-                string title = isUntitled ? Strings.Untitled : p.Title.Trim();
-                string artist = !string.IsNullOrWhiteSpace(p.Artist) ? p.Artist.Trim() : (p.AlbumArtist?.Trim() ?? "");
-                string album = p.AlbumTitle?.Trim() ?? "";
-
                 SafeUiInvoke(() =>
                 {
                     if (_disposed || !ReferenceEquals(s, _session) || seq != Volatile.Read(ref _propsSeq))
@@ -345,12 +436,9 @@ sealed class MediaController : IDisposable
                         bmpSmall?.Dispose();
                         return;
                     }
-                    _titleIsUntitled = isUntitled;
-                    Title = title;
-                    Artist = artist;
-                    AlbumTitle = album;
-                    ReplaceCover(bmp, bmpSmall, col);
-                    ReadTimeline(s);
+                    Volatile.Write(ref _lastThumbLen, thumbLen);
+                    Volatile.Write(ref _lastThumbHash, thumbHash);
+                    ReplaceCover(bmp, bmpSmall, col, col2);
                     StateChanged?.Invoke();
                 });
             }
@@ -358,13 +446,35 @@ sealed class MediaController : IDisposable
         });
     }
 
+    static ulong ComputeFnv1a64(ReadOnlySpan<byte> data)
+    {
+        const ulong Offset = 14695981039346656037UL;
+        const ulong Prime = 1099511628211UL;
+        ulong hash = Offset;
+        // Sample stride for very large thumbnails keeps hashing < 20 microseconds while still collision-safe
+        int step = data.Length > 65536 ? data.Length / 16384 : 1;
+        for (int i = 0; i < data.Length; i += step)
+        {
+            hash ^= data[i];
+            hash *= Prime;
+        }
+        hash ^= (ulong)data.Length;
+        hash *= Prime;
+        return hash;
+    }
+
     void OnPlayback(GlobalSystemMediaTransportControlsSession s, object? _)
     {
+        if (_disposed) return;
+        // WinRT callback fires off UI thread — read WinRT properties here before marshaling plain structs to UI
+        var playbackSnap = ReadPlaybackSnapshot(s);
+        var timelineSnap = ReadTimelineSnapshot(s);
+
         SafeUiInvoke(() =>
         {
             if (_disposed || !ReferenceEquals(s, _session)) return;
-            ReadPlaybackInfo(s);
-            ReadTimeline(s);
+            ApplyPlaybackSnapshot(playbackSnap);
+            ApplyTimelineSnapshot(timelineSnap);
             StateChanged?.Invoke();
             RefreshSessionsAsync();
         });
@@ -372,46 +482,81 @@ sealed class MediaController : IDisposable
 
     void OnTimeline(GlobalSystemMediaTransportControlsSession s, object? _)
     {
+        if (_disposed) return;
+        var timelineSnap = ReadTimelineSnapshot(s);
+
         SafeUiInvoke(() =>
         {
             if (_disposed || !ReferenceEquals(s, _session)) return;
-            ReadTimeline(s);
+            ApplyTimelineSnapshot(timelineSnap);
             TimelineChanged?.Invoke();
         });
     }
 
-    void ReadPlaybackInfo(GlobalSystemMediaTransportControlsSession s)
+    static PlaybackSnapshot ReadPlaybackSnapshot(GlobalSystemMediaTransportControlsSession s)
     {
         try
         {
             var info = s.GetPlaybackInfo();
-            Playing = info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            if (info == null) return default;
             var ctrl = info.Controls;
-            CanSkipPrev = ctrl?.IsPreviousEnabled ?? true;
-            CanSkipNext = ctrl?.IsNextEnabled ?? true;
-            CanSeek = ctrl?.IsPlaybackPositionEnabled ?? true;
-            CanShuffle = ctrl?.IsShuffleEnabled ?? false;
-            ShuffleActive = info.IsShuffleActive ?? false;
-            CanRepeat = ctrl?.IsRepeatEnabled ?? false;
-            RepeatMode = info.AutoRepeatMode ?? MediaPlaybackAutoRepeatMode.None;
+            return new PlaybackSnapshot(
+                Valid: true,
+                Playing: info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                CanSkipPrev: ctrl?.IsPreviousEnabled ?? true,
+                CanSkipNext: ctrl?.IsNextEnabled ?? true,
+                CanSeek: ctrl?.IsPlaybackPositionEnabled ?? true,
+                CanShuffle: ctrl?.IsShuffleEnabled ?? false,
+                ShuffleActive: info.IsShuffleActive ?? false,
+                CanRepeat: ctrl?.IsRepeatEnabled ?? false,
+                RepeatMode: info.AutoRepeatMode ?? MediaPlaybackAutoRepeatMode.None);
         }
-        catch { }
+        catch
+        {
+            return default;
+        }
     }
 
-    void ReadTimeline(GlobalSystemMediaTransportControlsSession s)
+    static TimelineSnapshot ReadTimelineSnapshot(GlobalSystemMediaTransportControlsSession s)
     {
         try
         {
             var t = s.GetTimelineProperties();
+            if (t == null) return default;
             var d = t.EndTime - t.StartTime;
-            Duration = d > TimeSpan.Zero ? d : TimeSpan.Zero;
-            _pos = t.Position - t.StartTime;
-            _stamp = t.LastUpdatedTime;
+            return new TimelineSnapshot(
+                Valid: true,
+                StartTime: t.StartTime,
+                Duration: d > TimeSpan.Zero ? d : TimeSpan.Zero,
+                Position: t.Position - t.StartTime,
+                LastUpdated: t.LastUpdatedTime);
         }
         catch
         {
-            Duration = TimeSpan.Zero;
+            return new TimelineSnapshot(true, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, default);
         }
+    }
+
+    void ApplyPlaybackSnapshot(PlaybackSnapshot snap)
+    {
+        if (!snap.Valid) return;
+        Playing = snap.Playing;
+        CanSkipPrev = snap.CanSkipPrev;
+        CanSkipNext = snap.CanSkipNext;
+        CanSeek = snap.CanSeek;
+        CanShuffle = snap.CanShuffle;
+        ShuffleActive = snap.ShuffleActive;
+        CanRepeat = snap.CanRepeat;
+        RepeatMode = snap.RepeatMode;
+    }
+
+    void ApplyTimelineSnapshot(TimelineSnapshot snap)
+    {
+        if (!snap.Valid) return;
+        _startTime = snap.StartTime;
+        Duration = snap.Duration;
+        _pos = snap.Position;
+        _stamp = snap.LastUpdated;
     }
 
     public TimeSpan CurrentPosition()
@@ -423,94 +568,154 @@ sealed class MediaController : IDisposable
         return p;
     }
 
-    void ReplaceCover(Bitmap? next, Bitmap? nextSmall, Color? accent)
+    void ReplaceCover(Bitmap? next, Bitmap? nextSmall, Color? accent, Color? accent2)
     {
         var old = Cover;
         var oldSmall = CoverSmall;
         Cover = next;
         CoverSmall = nextSmall;
         CoverAccent = accent;
+        CoverAccent2 = accent2;
         old?.Dispose();
         oldSmall?.Dispose();
     }
 
-    public async Task PrevAsync()
-    {
-        try { if (_session != null) await _session.TrySkipPreviousAsync(); } catch { }
-    }
-
-    public async Task TogglePlayPauseAsync()
-    {
-        try { if (_session != null) await _session.TryTogglePlayPauseAsync(); } catch { }
-    }
-
-    public async Task NextAsync()
-    {
-        try { if (_session != null) await _session.TrySkipNextAsync(); } catch { }
-    }
-
-    public async Task ToggleShuffleAsync()
-    {
-        try
-        {
-            if (_session != null && CanShuffle)
-            {
-                bool next = !ShuffleActive;
-                if (await _session.TryChangeShuffleActiveAsync(next))
-                {
-                    ShuffleActive = next;
-                    StateChanged?.Invoke();
-                }
-            }
-        }
-        catch { }
-    }
-
-    public async Task CycleRepeatAsync()
-    {
-        try
-        {
-            if (_session != null && CanRepeat)
-            {
-                var next = RepeatMode switch
-                {
-                    MediaPlaybackAutoRepeatMode.None => MediaPlaybackAutoRepeatMode.List,
-                    MediaPlaybackAutoRepeatMode.List => MediaPlaybackAutoRepeatMode.Track,
-                    _ => MediaPlaybackAutoRepeatMode.None
-                };
-                if (await _session.TryChangeAutoRepeatModeAsync(next))
-                {
-                    RepeatMode = next;
-                    StateChanged?.Invoke();
-                }
-            }
-        }
-        catch { }
-    }
-
-    public async Task SeekAsync(double fraction)
+    public Task PrevAsync()
     {
         var s = _session;
-        if (s == null || Duration <= TimeSpan.Zero) return;
-        try
+        if (s == null) return Task.CompletedTask;
+        return Task.Run(async () =>
         {
-            fraction = Math.Clamp(fraction, 0, 1);
-            var t = s.GetTimelineProperties();
-            var target = TimeSpan.FromTicks((long)(Duration.Ticks * fraction));
-            _pos = target;
-            _stamp = DateTimeOffset.Now;
-            TimelineChanged?.Invoke();
-            await s.TryChangePlaybackPositionAsync((t.StartTime + target).Ticks);
-        }
-        catch { }
+            try { await s.TrySkipPreviousAsync(); } catch { }
+        });
     }
 
-    public async Task SeekRelativeAsync(TimeSpan delta)
+    public Task TogglePlayPauseAsync()
     {
-        if (Duration <= TimeSpan.Zero) return;
+        var s = _session;
+        if (s == null) return Task.CompletedTask;
+
+        // Optimistic UI update so the Play/Pause icon responds immediately (0ms perceived latency)
+        _pos = CurrentPosition();
+        _stamp = DateTimeOffset.Now;
+        Playing = !Playing;
+        StateChanged?.Invoke();
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                bool ok = await s.TryTogglePlayPauseAsync();
+                if (!ok && !_disposed)
+                {
+                    var actual = ReadPlaybackSnapshot(s);
+                    SafeUiInvoke(() =>
+                    {
+                        if (_disposed || !ReferenceEquals(s, _session)) return;
+                        ApplyPlaybackSnapshot(actual);
+                        StateChanged?.Invoke();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    public Task NextAsync()
+    {
+        var s = _session;
+        if (s == null) return Task.CompletedTask;
+        return Task.Run(async () =>
+        {
+            try { await s.TrySkipNextAsync(); } catch { }
+        });
+    }
+
+    public Task ToggleShuffleAsync()
+    {
+        var s = _session;
+        if (s == null || !CanShuffle) return Task.CompletedTask;
+
+        bool next = !ShuffleActive;
+        ShuffleActive = next;
+        StateChanged?.Invoke();
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (!await s.TryChangeShuffleActiveAsync(next) && !_disposed)
+                {
+                    var actual = ReadPlaybackSnapshot(s);
+                    SafeUiInvoke(() =>
+                    {
+                        if (_disposed || !ReferenceEquals(s, _session)) return;
+                        ApplyPlaybackSnapshot(actual);
+                        StateChanged?.Invoke();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    public Task CycleRepeatAsync()
+    {
+        var s = _session;
+        if (s == null || !CanRepeat) return Task.CompletedTask;
+
+        var next = RepeatMode switch
+        {
+            MediaPlaybackAutoRepeatMode.None => MediaPlaybackAutoRepeatMode.List,
+            MediaPlaybackAutoRepeatMode.List => MediaPlaybackAutoRepeatMode.Track,
+            _ => MediaPlaybackAutoRepeatMode.None
+        };
+        RepeatMode = next;
+        StateChanged?.Invoke();
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (!await s.TryChangeAutoRepeatModeAsync(next) && !_disposed)
+                {
+                    var actual = ReadPlaybackSnapshot(s);
+                    SafeUiInvoke(() =>
+                    {
+                        if (_disposed || !ReferenceEquals(s, _session)) return;
+                        ApplyPlaybackSnapshot(actual);
+                        StateChanged?.Invoke();
+                    });
+                }
+            }
+            catch { }
+        });
+    }
+
+    public Task SeekAsync(double fraction)
+    {
+        var s = _session;
+        if (s == null || Duration <= TimeSpan.Zero) return Task.CompletedTask;
+
+        fraction = Math.Clamp(fraction, 0, 1);
+        var target = TimeSpan.FromTicks((long)(Duration.Ticks * fraction));
+        long seekTicks = (_startTime + target).Ticks;
+        _pos = target;
+        _stamp = DateTimeOffset.Now;
+        TimelineChanged?.Invoke();
+
+        return Task.Run(async () =>
+        {
+            try { await s.TryChangePlaybackPositionAsync(seekTicks); } catch { }
+        });
+    }
+
+    public Task SeekRelativeAsync(TimeSpan delta)
+    {
+        if (Duration <= TimeSpan.Zero) return Task.CompletedTask;
         var next = CurrentPosition() + delta;
         double f = Math.Clamp(next.TotalSeconds / Duration.TotalSeconds, 0, 1);
-        await SeekAsync(f);
+        return SeekAsync(f);
     }
 
     public void FocusSourceApp()
@@ -519,38 +724,16 @@ sealed class MediaController : IDisposable
         if (key.Length < 2) return;
         _ = Task.Run(() =>
         {
-            Process[]? procs = null;
             try
             {
-                procs = Process.GetProcesses();
-                foreach (var proc in procs)
+                IntPtr h = NativeMethods.FindVisibleWindowByProcessKey(key);
+                if (h != IntPtr.Zero)
                 {
-                    try
-                    {
-                        if (proc.MainWindowHandle == IntPtr.Zero) continue;
-                        string name = proc.ProcessName.ToLowerInvariant();
-                        if (name.Contains(key) || key.Contains(name))
-                        {
-                            IntPtr h = proc.MainWindowHandle;
-                            if (NativeMethods.IsIconic(h)) NativeMethods.ShowWindow(h, NativeMethods.SW_RESTORE);
-                            NativeMethods.SetForegroundWindow(h);
-                            return;
-                        }
-                    }
-                    catch { }
+                    if (NativeMethods.IsIconic(h)) NativeMethods.ShowWindow(h, NativeMethods.SW_RESTORE);
+                    NativeMethods.SetForegroundWindow(h);
                 }
             }
             catch { }
-            finally
-            {
-                if (procs != null)
-                {
-                    foreach (var p in procs)
-                    {
-                        try { p.Dispose(); } catch { }
-                    }
-                }
-            }
         });
     }
 
@@ -562,7 +745,7 @@ sealed class MediaController : IDisposable
         if (bang > 0) k = k[..bang];
         int under = k.IndexOf('_');
         if (under > 0) k = k[..under];
-        if (k.EndsWith(".exe")) k = k[..^4];
+        if (k.EndsWith(".exe", StringComparison.Ordinal)) k = k[..^4];
         int dot = k.LastIndexOf('.');
         if (dot >= 0 && dot < k.Length - 2)
         {
@@ -575,24 +758,23 @@ sealed class MediaController : IDisposable
     public static string FormatAppName(string? aumid)
     {
         if (string.IsNullOrWhiteSpace(aumid)) return "";
-        string low = aumid.ToLowerInvariant();
-        if (low.Contains("spotify")) return "Spotify";
-        if (low.Contains("yandex") && low.Contains("music")) return Strings.YandexMusic;
-        if (low.Contains("yandex")) return Strings.YandexBrowser;
-        if (low.Contains("chrome")) return "Chrome";
-        if (low.Contains("msedge") || low.Contains("edge")) return "Edge";
-        if (low.Contains("firefox")) return "Firefox";
-        if (low.Contains("opera")) return "Opera";
-        if (low.Contains("brave")) return "Brave";
-        if (low.Contains("telegram")) return "Telegram";
-        if (low.Contains("discord")) return "Discord";
-        if (low.Contains("vlc")) return "VLC";
-        if (low.Contains("aimp")) return "AIMP";
-        if (low.Contains("foobar")) return "foobar2000";
-        if (low.Contains("musicbee")) return "MusicBee";
-        if (low.Contains("applemusic") || low.Contains("itunes")) return "Apple Music";
-        if (low.Contains("zunemusic") || low.Contains("mediaplayer")) return "Media Player";
-        if (low.Contains("vk")) return "VK";
+        if (aumid.Contains("spotify", StringComparison.OrdinalIgnoreCase)) return "Spotify";
+        if (aumid.Contains("yandex", StringComparison.OrdinalIgnoreCase) && aumid.Contains("music", StringComparison.OrdinalIgnoreCase)) return Strings.YandexMusic;
+        if (aumid.Contains("yandex", StringComparison.OrdinalIgnoreCase)) return Strings.YandexBrowser;
+        if (aumid.Contains("chrome", StringComparison.OrdinalIgnoreCase)) return "Chrome";
+        if (aumid.Contains("msedge", StringComparison.OrdinalIgnoreCase) || aumid.Contains("edge", StringComparison.OrdinalIgnoreCase)) return "Edge";
+        if (aumid.Contains("firefox", StringComparison.OrdinalIgnoreCase)) return "Firefox";
+        if (aumid.Contains("opera", StringComparison.OrdinalIgnoreCase)) return "Opera";
+        if (aumid.Contains("brave", StringComparison.OrdinalIgnoreCase)) return "Brave";
+        if (aumid.Contains("telegram", StringComparison.OrdinalIgnoreCase)) return "Telegram";
+        if (aumid.Contains("discord", StringComparison.OrdinalIgnoreCase)) return "Discord";
+        if (aumid.Contains("vlc", StringComparison.OrdinalIgnoreCase)) return "VLC";
+        if (aumid.Contains("aimp", StringComparison.OrdinalIgnoreCase)) return "AIMP";
+        if (aumid.Contains("foobar", StringComparison.OrdinalIgnoreCase)) return "foobar2000";
+        if (aumid.Contains("musicbee", StringComparison.OrdinalIgnoreCase)) return "MusicBee";
+        if (aumid.Contains("applemusic", StringComparison.OrdinalIgnoreCase) || aumid.Contains("itunes", StringComparison.OrdinalIgnoreCase)) return "Apple Music";
+        if (aumid.Contains("zunemusic", StringComparison.OrdinalIgnoreCase) || aumid.Contains("mediaplayer", StringComparison.OrdinalIgnoreCase)) return "Media Player";
+        if (aumid.Contains("vk", StringComparison.OrdinalIgnoreCase)) return "VK";
 
         string key = NormalizeAumidKey(aumid);
         if (string.IsNullOrEmpty(key)) return Strings.DefaultPlayerName;

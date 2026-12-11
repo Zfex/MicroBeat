@@ -8,7 +8,6 @@ Release/
 *.snupkg
 *.pdb
 *.exe
-!MicroBeat.exe
 *.dll
 
 # IDE & Editors

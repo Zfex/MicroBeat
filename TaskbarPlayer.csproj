@@ -12,7 +12,8 @@
     <PublishSingleFile>true</PublishSingleFile>
     <EnableCompressionInSingleFile Condition="'$(SelfContained)' == 'true'">true</EnableCompressionInSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <TieredPGO>false</TieredPGO>
+    <TieredPGO>true</TieredPGO>
+    <PublishReadyToRun>true</PublishReadyToRun>
 
     <!-- Product metadata -->
     <AssemblyName>MicroBeat</AssemblyName>
@@ -21,9 +22,9 @@
     <Title>MicroBeat</Title>
     <ApplicationIcon>assets\MicroBeat.ico</ApplicationIcon>
     <Description>MicroBeat — lightweight Windows 11 Fluent taskbar media player widget with SMTC controls, per-app volume, and live FFT spectrum visualizer.</Description>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>2.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
