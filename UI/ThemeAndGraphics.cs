@@ -55,9 +55,6 @@ static class ThemeAndGraphics
             (int)Math.Round(a.B + (b.B - a.B) * t));
     }
 
-    /// <summary>
-    /// Adjusts an accent color so it has strong contrast and looks vivid in Light or Dark mode.
-    /// </summary>
     public static Color AdjustAccentForTheme(Color c, bool light)
     {
         float b = c.GetBrightness();
@@ -72,10 +69,7 @@ static class ThemeAndGraphics
         return c;
     }
 
-    /// <summary>
-    /// Extracts a primary and secondary vibrant accent color from album art using hue-bucketed scoring
-    /// (avoids muddy grey/brown averages and provides dual-tone colors for ambient glassmorphism glow).
-    /// </summary>
+    // Extract primary and secondary accent colors from cover art via 24 hue buckets
     public static (Color Primary, Color Secondary) ExtractCoverPalette(Bitmap src)
     {
         const int Size = 32;
@@ -278,10 +272,7 @@ static class ThemeAndGraphics
         }
     }
 
-    /// <summary>
-    /// Draws a soft, heavily blurred version of album artwork fading smoothly downward into the background
-    /// (Apple Music / Windows 11 Fluent Now Playing aesthetic). Intended to be drawn once into an offscreen cache.
-    /// </summary>
+    // 3-pass separable box blur on a 32x32 thumbnail with vertical alpha fade (drawn into offscreen cache)
     public static void DrawBlurredCoverBackdrop(Graphics g, Bitmap src, Rectangle bounds, bool light, bool backdropActive)
     {
         if (bounds.Width <= 4 || bounds.Height <= 4) return;
@@ -353,7 +344,7 @@ static class ThemeAndGraphics
                 }
             }
 
-            // Apply smooth vertical fade-out so blurred artwork melts organically into glass background
+            // Vertical alpha fade-out to zero at bottom
             float peakAlpha = backdropActive
                 ? (light ? 0.20f : 0.26f)
                 : (light ? 0.24f : 0.34f);
@@ -383,9 +374,6 @@ static class ThemeAndGraphics
         g.InterpolationMode = prevInterp;
     }
 
-    /// <summary>
-    /// Draws a smooth band-free radial ambient glow (e.g., behind album artwork or Play/Pause button).
-    /// </summary>
     public static void DrawRadialGlow(Graphics g, Rectangle bounds, Color color, int centerAlpha)
     {
         if (bounds.Width <= 2 || bounds.Height <= 2 || centerAlpha <= 0) return;
@@ -408,10 +396,6 @@ static class ThemeAndGraphics
         g.FillPath(pgb, path);
     }
 
-    /// <summary>
-    /// Draws a 1px translucent glassmorphism gradient rim following rounded window corners.
-    /// In Crystal Glass mode adds a brighter top-left catchlight and subtle inner depth bevel.
-    /// </summary>
     public static void DrawGlassBorder(Graphics g, Rectangle bounds, int radius, Color accent, bool light, bool crystalGlass = false)
     {
         if (bounds.Width <= 4 || bounds.Height <= 4) return;
@@ -489,14 +473,10 @@ static class ThemeAndGraphics
         }
     }
 
-    /// <summary>
-    /// Draws a liquid/crystal diagonal glass reflection sheen across the upper window surface.
-    /// </summary>
     public static void DrawCrystalGlassOverlay(Graphics g, Rectangle bounds, bool light)
     {
         if (bounds.Width <= 4 || bounds.Height <= 4) return;
 
-        // Diagonal glossy glass catchlight band
         using (var diag = new LinearGradientBrush(bounds, Color.Transparent, Color.Transparent, 128f))
         {
             diag.InterpolationColors = new ColorBlend(4)
@@ -520,10 +500,7 @@ static class ThemeAndGraphics
         g.FillRectangle(topBr, topBand);
     }
 
-    /// <summary>
-    /// Pixel-exact 1:1 bitmap blit (temporarily resets PixelOffsetMode.HighQuality so cached bitmaps
-    /// are never shifted by -0.5px and softened by bilinear resampling).
-    /// </summary>
+    // Reset PixelOffsetMode.HighQuality during 1:1 blit so GDI+ doesn't shift by -0.5px and soften cached bitmaps
     public static void BlitPixelExact(Graphics g, Bitmap bmp, int x, int y)
     {
         var prevOffset = g.PixelOffsetMode;
@@ -535,9 +512,6 @@ static class ThemeAndGraphics
         g.InterpolationMode = prevInterp;
     }
 
-    /// <summary>
-    /// Pixel-exact 1:1 clipped region blit for cached background layers.
-    /// </summary>
     public static void BlitRegionPixelExact(Graphics g, Bitmap bmp, Rectangle clip)
     {
         var prevOffset = g.PixelOffsetMode;
@@ -549,10 +523,7 @@ static class ThemeAndGraphics
         g.InterpolationMode = prevInterp;
     }
 
-    /// <summary>
-    /// Creates a crisp custom vector MicroBeat tray icon (beat bars + play triangle inside a rounded squircle).
-    /// Caller owns the returned Icon and must dispose it.
-    /// </summary>
+    // Caller owns and must dispose the returned Icon
     public static Icon CreateTrayIcon(Color accent)
     {
         const int S = 32;
@@ -608,8 +579,7 @@ static class ThemeAndGraphics
         return t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss");
     }
 
-    // Thread-local Win32 DrawThemeTextEx (DTT_COMPOSITED) & GDI+ caches for razor-sharp
-    // native ClearType-hinted text on Acrylic/Mica/Glass without alpha corruption or 0.5px blur.
+    // Thread-local DrawThemeTextEx (DTT_COMPOSITED) and GDI+ text caches
     [ThreadStatic] static Dictionary<int, StringFormat>? _sfCache;
     [ThreadStatic] static Bitmap? _measureBmp;
     [ThreadStatic] static Graphics? _measureGfx;
@@ -665,11 +635,7 @@ static class ThemeAndGraphics
         return _measureGfx;
     }
 
-    /// <summary>
-    /// Draws razor-sharp native Windows text. On translucent backdrops (Acrylic/Mica/Glass) uses
-    /// Win32 DrawThemeTextEx (DTT_COMPOSITED + AlphaBlend) for native ClearType-hinted glyphs with
-    /// full premultiplied alpha; in Solid mode uses native TextRenderer.
-    /// </summary>
+    // Uses Win32 DrawThemeTextEx (DTT_COMPOSITED) on translucent backdrops to preserve premultiplied alpha
     public static void DrawText(
         Graphics g,
         string text,
@@ -716,10 +682,6 @@ static class ThemeAndGraphics
             TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
     }
 
-    /// <summary>
-    /// Measures exact native GDI/DrawThemeTextEx width at the target DPI so edge-fade and marquee
-    /// match DrawFadedText pixel-for-pixel.
-    /// </summary>
     public static int MeasureGdiPlusWidth(string text, Font font, float dpi)
     {
         if (string.IsNullOrEmpty(text)) return 0;
@@ -729,10 +691,6 @@ static class ThemeAndGraphics
         return MeasureTextWidth(text, font, alphaSafe: true);
     }
 
-    /// <summary>
-    /// Renders single-line text onto a 32bppArgb offscreen strip using razor-sharp DrawThemeTextEx
-    /// with smooth alpha edge fade-out and pixel-exact 1:1 blitting (zero 0.5px blur).
-    /// </summary>
     public static void DrawFadedText(
         Graphics g,
         string text,
@@ -752,10 +710,7 @@ static class ThemeAndGraphics
         _fadedCache.Draw(g, text, font, rect, color, isLight, dropShadow, scrollOffset, fadeLeft, fadeRight, fadeWidthPx, loopGapPx);
     }
 
-    /// <summary>
-    /// Thread-local Win32 DrawThemeTextEx (DTT_COMPOSITED) renderer using a reusable 32-bit top-down DIB
-    /// and cached DPI-accurate HFONTs. Delivers native Windows 11 crispness on Acrylic, Mica, and Glass.
-    /// </summary>
+    // Reusable 32-bit top-down DIB + HFONT cache for Win32 DrawThemeTextEx (DTT_COMPOSITED)
     sealed class CompositedTextRenderer
     {
         readonly record struct FontKey(string Name, float Size, FontStyle Style, int Dpi);
@@ -996,7 +951,7 @@ static class ThemeAndGraphics
 
             var stripKey = new StripKey(text, font.Name, font.Size, font.Style, h, color.ToArgb(), isLight, dropShadow, dpi);
 
-            // Fast path at rest (scrollOffset == 0): pixel-exact blit of cached pre-faded snapshot
+            // Static fast path: blit cached pre-faded bitmap directly
             if (scrollOffset <= 0.01f && loopGapPx == 0)
             {
                 var staticKey = new StaticKey(stripKey, w, fadeLeft, fadeRight, fadePx);

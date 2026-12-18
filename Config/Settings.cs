@@ -188,10 +188,6 @@ sealed class AppSettings
         return new AppSettings();
     }
 
-    /// <summary>
-    /// Captures a JSON snapshot immediately and writes it atomically to disk on a background thread
-    /// with a 250ms debounce so settings clicks never perform synchronous file I/O on the UI thread.
-    /// </summary>
     public void Save()
     {
         string json;
@@ -218,9 +214,6 @@ sealed class AppSettings
         });
     }
 
-    /// <summary>
-    /// Synchronously flushes any pending debounced settings write (used on application exit).
-    /// </summary>
     public static void FlushPendingSave() => FlushCore(expectedSeq: null);
 
     static void FlushCore(int? expectedSeq)

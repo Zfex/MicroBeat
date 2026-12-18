@@ -21,10 +21,6 @@ sealed record UpdateCheckResult(
     string? AssetName = null,
     string? ReleasePageUrl = null);
 
-/// <summary>
-/// Checks GitHub Releases (Zfex/MicroBeat) for newer versions, streams the MicroBeat-Setup.exe
-/// installer to %TEMP% with live progress reporting, and launches it for seamless self-upgrade.
-/// </summary>
 static class UpdateService
 {
     const string RepoOwner = "Zfex";

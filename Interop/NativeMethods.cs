@@ -294,7 +294,7 @@ static class NativeMethods
     public static bool IsWindows11 => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
     public static bool IsBackdropSupported => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17763);
 
-    // Cached shell prefs & auto-hide state (avoids opening HKCU Registry / SHAppBarMessage every 250-500ms)
+    // Cached shell prefs & auto-hide state
     static long _shellPrefsReadTick;
     static bool _cachedCentered;
     static bool _cachedWidgets;
@@ -337,9 +337,6 @@ static class NativeMethods
         }
     }
 
-    /// <summary>
-    /// Returns true if <paramref name="other"/> currently sits higher in z-order than <paramref name="handle"/>.
-    /// </summary>
     public static bool IsWindowBehind(IntPtr handle, IntPtr other)
     {
         if (handle == IntPtr.Zero || other == IntPtr.Zero) return false;
@@ -376,16 +373,11 @@ static class NativeMethods
         DwmSetWindowAttribute(handle, DWMWA_BORDER_COLOR, ref colorRef, 4);
     }
 
-    /// <summary>
-    /// Applies borderless-compatible translucent Acrylic or soft Mica-style blur via SetWindowCompositionAttribute,
-    /// properly tinted for Light/Dark theme. Works on FormBorderStyle.None windows on Windows 10 (1809+) and Windows 11.
-    /// Returns true when a translucent backdrop is active.
-    /// </summary>
     public static bool ApplySystemBackdrop(IntPtr handle, BackdropMode mode, bool light)
     {
         if (handle == IntPtr.Zero) return false;
 
-        // Ensure DWMWA_SYSTEMBACKDROP_TYPE / extended frame never conflict with SetWindowCompositionAttribute
+        // Clear DWMWA_SYSTEMBACKDROP_TYPE so it doesn't fight SetWindowCompositionAttribute
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22621))
         {
             int none = DWMSBT_NONE;
@@ -400,10 +392,7 @@ static class NativeMethods
             return false;
         }
 
-        // 0xAABBGGRR tint:
-        //   Glass   = ultra-clear crystal liquid glass (low tint alpha, crisp blur-behind)
-        //   Acrylic = balanced frosted glass
-        //   Mica    = softer high-opacity matte surface
+        // 0xAABBGGRR
         byte alpha, r, g, b;
         if (mode == BackdropMode.Glass)
         {
@@ -415,14 +404,14 @@ static class NativeMethods
             if (light) { alpha = 0xC2; r = 244; g = 245; b = 250; }
             else       { alpha = 0xA8; r = 18;  g = 18;  b = 22;  }
         }
-        else // BackdropMode.Mica
+        else
         {
             if (light) { alpha = 0xE8; r = 246; g = 246; b = 250; }
             else       { alpha = 0xE2; r = 30;  g = 30;  b = 34;  }
         }
 
         uint abgr = ((uint)alpha << 24) | ((uint)b << 16) | ((uint)g << 8) | r;
-        // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, AccentFlags = 2 (draw gradient on borderless window)
+        // ACCENT_ENABLE_ACRYLICBLURBEHIND = 4, AccentFlags = 2 (draw gradient on borderless)
         return SetAccentPolicy(handle, accentState: 4, accentFlags: 2, gradientColor: abgr);
     }
 
@@ -461,7 +450,6 @@ static class NativeMethods
         }
     }
 
-    // ---------- Multi-monitor & Windows 11 Taskbar Inspection ----------
     public static bool IsTaskbarAutoHideEnabled(IntPtr primaryTaskbarHwnd = default)
     {
         long now = Environment.TickCount64;
@@ -502,10 +490,6 @@ static class NativeMethods
         return tray;
     }
 
-    /// <summary>
-    /// Finds a visible top-level window whose executable name matches <paramref name="normalizedKey"/>,
-    /// avoiding expensive Process.GetProcesses() enumeration over all OS processes.
-    /// </summary>
     public static IntPtr FindVisibleWindowByProcessKey(string normalizedKey)
     {
         if (string.IsNullOrEmpty(normalizedKey)) return IntPtr.Zero;
@@ -565,40 +549,26 @@ static class NativeMethods
         }
     }
 
-    /// <summary>
-    /// Detects whether an auto-hiding horizontal taskbar is currently slid off-screen.
-    /// </summary>
     public static bool IsTaskbarCollapsed(Rectangle tbRect, Screen screen)
     {
         var visible = Rectangle.Intersect(tbRect, screen.Bounds);
         return visible.Height <= 8 || visible.Width <= 8;
     }
 
-    /// <summary>
-    /// True when Windows 11 taskbar alignment is Centered (TaskbarAl == 1, default on Win 11).
-    /// </summary>
     public static bool IsTaskbarCentered()
     {
         EnsureShellPrefsFresh();
         return _cachedCentered;
     }
 
-    /// <summary>
-    /// True when the Windows 11 Widgets button is shown on the left side of the centered primary taskbar.
-    /// </summary>
     public static bool IsWidgetsButtonEnabled()
     {
         EnsureShellPrefsFresh();
         return _cachedWidgets;
     }
 
-    /// <summary>
-    /// Resolves the taskbar for the requested monitor index (-1 = Primary).
-    /// Uses fast direct HWND lookup and avoids EnumWindows on every timer tick.
-    /// </summary>
     public static TaskbarInfo? FindTaskbarForMonitor(int monitorIndex, TaskbarInfo? cached = null)
     {
-        // Fast path: primary taskbar (-1) never needs EnumWindows
         if (monitorIndex < 0)
         {
             IntPtr primary = (cached is { IsPrimary: true } c && IsWindow(c.Hwnd))
@@ -610,7 +580,6 @@ static class NativeMethods
             return new TaskbarInfo(primary, rect, scr, IsPrimary: true, MonitorIndex: -1);
         }
 
-        // Fast path: reuse validated cached secondary/specific monitor taskbar handle
         if (cached is { } existing && existing.MonitorIndex == monitorIndex && IsWindow(existing.Hwnd)
             && GetWindowRect(existing.Hwnd, out var cr))
         {

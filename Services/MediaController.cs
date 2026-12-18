@@ -98,9 +98,6 @@ sealed class MediaController : IDisposable
         AttachAsync(preferSystemCurrent: _pinnedAumid == null);
     }
 
-    /// <summary>
-    /// Returns the cached session list instantly with zero WinRT IPC on the UI thread.
-    /// </summary>
     public IReadOnlyList<SessionSummary> GetSessions() => _cachedSessions;
 
     public void RefreshSessionsAsync()
@@ -316,7 +313,7 @@ sealed class MediaController : IDisposable
                 string album = p.AlbumTitle?.Trim() ?? "";
                 var timelineSnap = ReadTimelineSnapshot(s);
 
-                // Stage 1: publish text metadata & timeline immediately (<5ms) before decoding/resizing cover art
+                // Publish text metadata before decoding cover art
                 SafeUiInvoke(() =>
                 {
                     if (_disposed || !ReferenceEquals(s, _session) || seq != Volatile.Read(ref _propsSeq))
@@ -347,7 +344,6 @@ sealed class MediaController : IDisposable
 
                 if (p.Thumbnail == null) return;
 
-                // Stage 2: decode cover art off UI thread, deduplicating identical thumbnails
                 byte[]? thumbBytes = null;
                 int thumbLen = 0;
                 ulong thumbHash = 0;
@@ -371,7 +367,6 @@ sealed class MediaController : IDisposable
 
                 if (_disposed || seq != Volatile.Read(ref _propsSeq)) return;
 
-                // Skip expensive GDI+ decode + bicubic resize + palette extraction when cover bytes are identical
                 if (thumbLen == Volatile.Read(ref _lastThumbLen) && thumbHash == Volatile.Read(ref _lastThumbHash) && Cover != null)
                     return;
 
@@ -387,7 +382,6 @@ sealed class MediaController : IDisposable
                     int srcX = (img.Width - side) / 2;
                     int srcY = (img.Height - side) / 2;
 
-                    // 384px in 32bppPArgb is crisp on high DPI and 44% fewer pixels to resample than 512px
                     const int BigSize = 384;
                     bmp = new Bitmap(BigSize, BigSize, PixelFormat.Format32bppPArgb);
                     using (var g = Graphics.FromImage(bmp))
@@ -451,7 +445,6 @@ sealed class MediaController : IDisposable
         const ulong Offset = 14695981039346656037UL;
         const ulong Prime = 1099511628211UL;
         ulong hash = Offset;
-        // Sample stride for very large thumbnails keeps hashing < 20 microseconds while still collision-safe
         int step = data.Length > 65536 ? data.Length / 16384 : 1;
         for (int i = 0; i < data.Length; i += step)
         {
@@ -466,7 +459,6 @@ sealed class MediaController : IDisposable
     void OnPlayback(GlobalSystemMediaTransportControlsSession s, object? _)
     {
         if (_disposed) return;
-        // WinRT callback fires off UI thread — read WinRT properties here before marshaling plain structs to UI
         var playbackSnap = ReadPlaybackSnapshot(s);
         var timelineSnap = ReadTimelineSnapshot(s);
 
@@ -595,7 +587,7 @@ sealed class MediaController : IDisposable
         var s = _session;
         if (s == null) return Task.CompletedTask;
 
-        // Optimistic UI update so the Play/Pause icon responds immediately (0ms perceived latency)
+        // Flip state immediately; rollback below if the SMTC call fails
         _pos = CurrentPosition();
         _stamp = DateTimeOffset.Now;
         Playing = !Playing;

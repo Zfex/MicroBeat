@@ -11,10 +11,6 @@ readonly record struct LyricLine(TimeSpan Time, string Text);
 
 sealed record LyricsResult(bool Found, bool IsSynced, IReadOnlyList<LyricLine> Lines, string TrackKey);
 
-/// <summary>
-/// Fetches time-synced (LRC) and plain lyrics from the open LRCLIB API (no API key required)
-/// with in-memory LRU + persistent disk caching, [GeneratedRegex], fallback search, and cancellation support.
-/// </summary>
 static partial class LyricsService
 {
     sealed class DiskCacheEntry
@@ -184,7 +180,6 @@ static partial class LyricsService
                 return cached;
         }
 
-        // Fast persistent disk cache lookup before hitting network
         var fromDisk = await TryReadDiskCacheAsync(key, ct).ConfigureAwait(false);
         if (fromDisk != null)
         {
@@ -196,7 +191,6 @@ static partial class LyricsService
 
         try
         {
-            // 1. Exact lookup via /api/get
             string cleanTitle = CleanTitle(title);
             string primaryArtist = ExtractPrimaryArtist(artist);
 
@@ -204,7 +198,6 @@ static partial class LyricsService
             if (exact == null && !string.Equals(cleanTitle, title, StringComparison.OrdinalIgnoreCase))
                 exact = await TryFetchExactAsync(cleanTitle, primaryArtist, "", duration, ct).ConfigureAwait(false);
 
-            // 2. Fallback fuzzy search via /api/search
             exact ??= await TrySearchAsync(cleanTitle, primaryArtist, duration, ct).ConfigureAwait(false);
 
             if (exact != null)
@@ -273,7 +266,6 @@ static partial class LyricsService
             File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
             File.Move(tmp, path, overwrite: true);
 
-            // Lightweight cap on disk cache files
             var files = Directory.GetFiles(DiskCacheDir, "*.json");
             if (files.Length > MaxDiskCacheFiles)
             {

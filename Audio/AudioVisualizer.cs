@@ -3,11 +3,6 @@ using NAudio.Wave;
 
 namespace TaskbarPlayer;
 
-/// <summary>
-/// Lightweight real-time WASAPI loopback FFT spectrum analyzer.
-/// Runs capture, float-Span mixing, and precomputed-table float FFT entirely off the UI thread,
-/// publishing 20 normalized band levels lock-free so the UI thread never blocks or computes FFT.
-/// </summary>
 sealed class AudioVisualizer : IDisposable
 {
     public const int BandCount = 20;
@@ -103,9 +98,6 @@ sealed class AudioVisualizer : IDisposable
         _ = Task.Run(() => StartWorker(gen));
     }
 
-    /// <summary>
-    /// Restarts loopback capture on the new default playback device if currently running.
-    /// </summary>
     public void RestartIfRunning()
     {
         if (_disposed) return;
@@ -253,7 +245,7 @@ sealed class AudioVisualizer : IDisposable
         long now = Environment.TickCount64;
         Volatile.Write(ref _lastAudioTick, now);
 
-        // Compute FFT at most ~45 Hz on the audio callback thread (leaves UI thread 100% free of DSP)
+        // Run FFT at ~45 Hz on the capture thread
         if (now - _lastFftTick >= 22)
         {
             _lastFftTick = now;
@@ -329,9 +321,6 @@ sealed class AudioVisualizer : IDisposable
         }
     }
 
-    /// <summary>
-    /// Lock-free UI-thread read of the latest background-computed spectrum levels with smooth attack/decay and peak hold.
-    /// </summary>
     public void Sample(float[] target, float[]? targetPeaks, bool active)
     {
         int n = Math.Min(target.Length, BandCount);

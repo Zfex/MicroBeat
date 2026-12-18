@@ -4,12 +4,7 @@ using System.Drawing.Imaging;
 
 namespace TaskbarPlayer;
 
-/// <summary>
-/// Non-activating, click-through Windows 11 glass corner toast for:
-/// 1) Now Playing track change notifications (2.6s), and
-/// 2) Per-app player volume OSD when adjusting music volume via global hotkeys in fullscreen/games (1.5s).
-/// Reuses a single HWND and stops all timers when hidden (0% idle CPU).
-/// </summary>
+// Corner toast for track changes and global player-volume OSD (click-through, non-activating)
 sealed class TrackToastForm : Form
 {
     enum ToastMode { Track, Volume }

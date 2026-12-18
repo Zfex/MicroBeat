@@ -99,7 +99,7 @@ sealed class PlayerBar : Form
     string _lastToastTrackKey = "";
     bool _toastPrimed;
 
-    // Inline Volume OSD (on mouse wheel over bar or global player-volume hotkeys — all WASAPI calls run off UI thread)
+    // Inline volume OSD (mouse wheel over bar and global player-volume hotkeys)
     readonly object _barVolLock = new();
     VolumeController? _barVol;
     string? _barVolAumid;
@@ -322,7 +322,6 @@ sealed class PlayerBar : Form
         base.OnPaintBackground(e);
     }
 
-    // ---------- Theme, Backdrop & Accent ----------
     void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
         NativeMethods.InvalidateShellPrefsCache();
@@ -442,7 +441,6 @@ sealed class PlayerBar : Form
         }
     }
 
-    // ---------- Media events ----------
     void OnMediaStateChanged()
     {
         if (IsDisposed) return;
@@ -500,7 +498,7 @@ sealed class PlayerBar : Form
 
         if (string.Equals(key, _lastToastTrackKey, StringComparison.Ordinal))
         {
-            // Stage 2 cover arrival: update cover seamlessly on the already-visible toast
+            // Cover arrived after metadata; update the visible toast in place
             _toast?.UpdateCoverIfShowing(key, Media.CoverSmall ?? Media.Cover);
             return;
         }
@@ -633,7 +631,6 @@ sealed class PlayerBar : Form
         }
     }
 
-    // ---------- Timers ----------
     double GetTargetProgFrac()
     {
         if (Media.Duration <= TimeSpan.Zero) return 0;
@@ -854,7 +851,7 @@ sealed class PlayerBar : Form
             }
         }
 
-        // Hover marquee for overflowing title with seamless loop and smooth ease-back on leave
+        // Hover marquee for overflowing title
         if (Settings.EnableMarquee && _hoverWidget && Visible && !_draggingPos)
         {
             EnsureCachedTitleWidth();
@@ -900,7 +897,6 @@ sealed class PlayerBar : Form
         EnsureAnimTimer();
     }
 
-    // ---------- Multi-monitor, Auto-hide & Win11 Centered Taskbar Positioning ----------
     internal void UpdatePosition()
     {
         // Never fight z-order or hide the bar while the user is interacting with the context menu
@@ -993,7 +989,6 @@ sealed class PlayerBar : Form
         if (_animTimer.Enabled) _animTimer.Stop();
     }
 
-    // ---------- Context Menu & Tray ----------
     void BuildTrayAndMenu()
     {
         _menuRenderer.StyleDropDown(_menu);
@@ -1061,7 +1056,7 @@ sealed class PlayerBar : Form
                 onClick: () => Media.FocusSourceApp()));
         }
 
-        // Active media sessions switcher (from cached snapshot — zero WinRT IPC on UI thread)
+        // Active media sessions switcher (cached snapshot)
         var sessions = Media.GetSessions();
         if (sessions.Count > 0)
         {
@@ -1182,7 +1177,6 @@ sealed class PlayerBar : Form
         _menu.Show(screenPos);
     }
 
-    // ---------- Inline Bar Volume & Global Player Volume (non-blocking background worker) ----------
     void QueueBarVolumeDelta(float delta, bool fromGlobalHotkey = false)
     {
         string? targetAumid = Media.Aumid;
@@ -1312,7 +1306,6 @@ sealed class PlayerBar : Form
         VolumeController.DisposeAsync(old);
     }
 
-    // ---------- Mouse Interaction ----------
     int HitButton(Point p)
     {
         if (_play.Contains(p)) return 2;
@@ -1525,7 +1518,6 @@ sealed class PlayerBar : Form
         _fly.OpenWithLyrics();
     }
 
-    // ---------- Layout & Painting ----------
     void EnsureLayout()
     {
         if (_layoutDirty)
@@ -1653,7 +1645,7 @@ sealed class PlayerBar : Form
         if (crystalGlass)
             ThemeAndGraphics.DrawCrystalGlassOverlay(g, new Rectangle(0, 0, Width, Height), _light);
 
-        // Cover art + mini equalizer badge (uses cached rounded thumbnail + 200ms crossfade, pixel-exact)
+        // Cover thumbnail and equalizer badge
         if (clip.IntersectsWith(_cRect))
         {
             int cRad = (int)(6 * s);
@@ -1737,7 +1729,6 @@ sealed class PlayerBar : Form
             }
         }
 
-        // Subtle glassmorphism border (double-beveled in Crystal Glass mode)
         ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), (int)(8 * s), _accent, _light, crystalGlass);
     }
 
@@ -1878,7 +1869,6 @@ sealed class PlayerBar : Form
         ThemeAndGraphics.DrawText(g, glyph, _fIcon, drawRect, col, cf, _backdropActive, _light);
     }
 
-    // ---------- Autostart ----------
     internal static bool IsAutostart()
     {
         try

@@ -3,11 +3,6 @@ using System.Drawing.Drawing2D;
 
 namespace TaskbarPlayer;
 
-/// <summary>
-/// Native Windows 11 Fluent Glassmorphism settings window with 3 segmented tabs,
-/// Acrylic/Mica backdrop matching the Flyout, smooth 60 FPS animated toggles & tab indicator,
-/// instant live preview, and one-click reset to defaults.
-/// </summary>
 sealed class SettingsForm : Form
 {
     readonly PlayerBar _bar;
@@ -415,7 +410,6 @@ sealed class SettingsForm : Form
         Location = new Point(x, y);
     }
 
-    // ---------- 60 FPS Animation Loop ----------
     bool NeedsAnim()
     {
         if (Math.Abs(_tabAnimPos - _activeTab) > 0.005f) return true;
@@ -485,7 +479,6 @@ sealed class SettingsForm : Form
         if (!NeedsAnim()) _animTimer.Stop();
     }
 
-    // ---------- Tabbed Layout ----------
     void RebuildLayout(bool resizeForm)
     {
         _pills.Clear();
@@ -767,7 +760,6 @@ sealed class SettingsForm : Form
             Size = new Size(w, totalH);
     }
 
-    // ---------- 1-Click Appearance Presets ----------
     bool IsPresetCrystalGlass() =>
         S.Backdrop == BackdropMode.Glass && S.DynamicAccent && S.BlurredCoverBackdrop
         && S.ShowVisualizer && S.VisualizerStyle == VisualizerStyle.AmbientPulse && !S.CompactFlyout;
@@ -834,7 +826,6 @@ sealed class SettingsForm : Form
         RefreshSelf();
     }
 
-    // ---------- Settings Apply Actions ----------
     void ApplyPosition(BarPositionMode mode)
     {
         S.PositionMode = mode;
@@ -923,7 +914,6 @@ sealed class SettingsForm : Form
         Invalidate();
     }
 
-    // ---------- Painting ----------
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
@@ -1191,11 +1181,9 @@ sealed class SettingsForm : Form
             ThemeAndGraphics.DrawText(g, pillTxt, _fLabel, hk.PillRect, txtCol, pillCenterFlags, _backdropActive, light);
         }
 
-        // Crisp 1px translucent gradient glassmorphism border (double-beveled in Crystal Glass mode)
         ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), accent, light, crystalGlass);
     }
 
-    // ---------- Mouse Interaction ----------
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);

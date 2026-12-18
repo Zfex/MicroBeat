@@ -7,11 +7,6 @@ namespace TaskbarPlayer;
 
 readonly record struct AudioOutputDevice(string Id, string FriendlyName, bool IsDefault);
 
-/// <summary>
-/// Thread-safe per-application volume & mute controller via Windows Core Audio (WASAPI),
-/// falling back to system master volume when no matching audio session is found.
-/// Intended to be constructed, queried, updated, and disposed on background threads.
-/// </summary>
 sealed class VolumeController : IDisposable
 {
     readonly object _lock = new();
@@ -96,7 +91,6 @@ sealed class VolumeController : IDisposable
         }
         finally
         {
-            // Dispose all non-owned AudioSessionControl COM wrappers immediately to prevent handle leaks
             foreach (var s in allEnumerated)
             {
                 if (!_ownedSessions.Contains(s))
@@ -199,7 +193,7 @@ sealed class VolumeController : IDisposable
 
     static string ExtractSessionProcessName(AudioSessionControl session, Dictionary<uint, string> pidCache)
     {
-        // Fast path: parse executable name from session identifier (avoids Process.GetProcessById kernel call)
+        // Try parsing the exe name from the session identifier before falling back to Process.GetProcessById
         try
         {
             string? id = session.GetSessionIdentifier;
@@ -412,10 +406,6 @@ sealed class VolumeController : IDisposable
     }
 }
 
-/// <summary>
-/// Watches for default Windows multimedia playback device changes (e.g. plugging in headphones)
-/// so volume controls and the FFT visualizer rebind seamlessly without restarting.
-/// </summary>
 sealed class AudioDeviceMonitor : IMMNotificationClient, IDisposable
 {
     readonly object _lock = new();
@@ -436,7 +426,6 @@ sealed class AudioDeviceMonitor : IMMNotificationClient, IDisposable
                     var en = new MMDeviceEnumerator();
                     en.RegisterEndpointNotificationCallback(this);
                     _enumerator = en;
-                    // Warm up the output device cache immediately on the same enumerator
                     AudioOutputSwitcher.RefreshCacheUsingEnumerator(en);
                 }
                 catch { }
@@ -449,7 +438,7 @@ sealed class AudioDeviceMonitor : IMMNotificationClient, IDisposable
         if (_disposed || flow != DataFlow.Render || role != Role.Multimedia) return;
         AudioOutputSwitcher.MarkDefaultOptimistic(defaultDeviceId);
         AudioOutputSwitcher.RefreshCacheAsync(delayMs: 120);
-        // Per Core Audio rules, return immediately from callback and dispatch work asynchronously
+        // Core Audio callbacks must return promptly; dispatch async
         _ = Task.Run(() =>
         {
             if (!_disposed) DefaultRenderDeviceChanged?.Invoke();
@@ -494,10 +483,7 @@ sealed class AudioDeviceMonitor : IMMNotificationClient, IDisposable
     }
 }
 
-/// <summary>
-/// Enumerates active Windows playback devices and switches the system default audio endpoint
-/// via the standard Core Audio IPolicyConfig COM interface (works on Windows 7–11 without admin rights).
-/// </summary>
+// Core Audio IPolicyConfig wrapper for switching the default playback endpoint
 static class AudioOutputSwitcher
 {
     [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]

@@ -4,10 +4,6 @@ namespace TaskbarPlayer;
 
 sealed record MenuItemMeta(string? IconGlyph = null, bool IsDanger = false, bool IsHeader = false);
 
-/// <summary>
-/// Custom Windows 11 Fluent renderer for ContextMenuStrip and its submenus.
-/// Supports dynamic Light/Dark theme, DPI scaling, accent checkmarks, rounded hover pills, and DWM rounded corners.
-/// </summary>
 sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
 {
     readonly Func<bool> _isLight;
@@ -133,9 +129,6 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
         };
     }
 
-    /// <summary>
-    /// Equalizes widths of all items inside a menu so hover pills align cleanly edge-to-edge.
-    /// </summary>
     public static void NormalizeWidths(ToolStripItemCollection items)
     {
         int maxW = 0;
@@ -288,6 +281,7 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
 
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
     {
+        if (e.Item == null) return;
         var rect = new Rectangle(e.Item.Width - P(22), 0, P(16), e.Item.Height);
         TextRenderer.DrawText(e.Graphics, "\uE76C", _fArrow, rect, FgMuted,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
