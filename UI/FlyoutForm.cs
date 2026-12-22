@@ -12,6 +12,8 @@ sealed partial class FlyoutForm : Form
 
     readonly PlayerBar _bar;
     MediaController Media => _bar.Media;
+    AudioVisualizer Viz => _bar.Visualizer;
+    bool UseDirect2D => _bar.Settings.HardwareAcceleration && Direct2DDevice.IsAvailable;
 
     bool _closing, _wasActive, _eventsAttached, _forceClose;
     bool _pinned;
@@ -37,21 +39,40 @@ sealed partial class FlyoutForm : Form
     // Focus guard and passive progress sync
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
 
-    // Animation, visualizer and marquee timer (stopped when idle)
+    // Animation, visualizer, vinyl and marquee timer (auto-scaled to monitor Hz up to 144 FPS)
     readonly System.Windows.Forms.Timer _fxTimer = new() { Interval = 16 };
     readonly Stopwatch _fxSw = new();
-    readonly AudioVisualizer _viz = new();
+    bool _hiResTimerHeld;
     readonly float[] _vizBands = new float[AudioVisualizer.BandCount];
     readonly float[] _vizPeaks = new float[AudioVisualizer.BandCount];
     readonly GraphicsPath _vizPath = new();
     bool _vizHadEnergy;
     float _vizAccumSec;
-    float _pulseEnergy;
 
-    // Cached offscreen layers (eliminates per-frame PathGradientBrush, SoftShadow, and TextureBrush cost)
+    // Direct2D 1.1 GPU surface for vinyl and visualizer cover stage
+    readonly Direct2DSurface _d2dCover = new();
+
+    // Vinyl turntable inertia
+    float _vinylAngle;
+    float _vinylVelocity;
+    Bitmap? _vinylLabelBmp;
+    Bitmap? _vinylLabelSrc;
+    int _vinylLabelSize;
+
+    // Track change slide/fade transition
+    string _flyTrackKey = "";
+    string _prevFlyTitle = "";
+    string _prevFlySub = "";
+    float _trackSlideAnim = 1f;
+    int _trackSlideDir = 1;
+
+    // Per-app glass audio mixer popup
+    AudioMixerPopup? _mixerPopup;
+
+    // Cached offscreen layers (eliminates per-frame SoftShadow and blurred backdrop cost)
     Bitmap? _bgCacheBmp;
-    int _bgCacheW, _bgCacheH, _bgCacheAccent, _bgCacheAccent2;
-    bool _bgCacheLight, _bgCacheBackdrop, _bgCacheBlurEnabled, _bgCacheCompact, _bgCacheGlass;
+    int _bgCacheW, _bgCacheH;
+    bool _bgCacheLight, _bgCacheBackdrop, _bgCacheBlurEnabled, _bgCacheCompact, _bgCacheGlass, _bgCacheVinyl;
     Bitmap? _bgCacheCoverSrc;
     Rectangle _bgCacheCover;
 
@@ -92,7 +113,7 @@ sealed partial class FlyoutForm : Form
     bool _progInit;
     float _displayVolValue;
     bool _volInit;
-    readonly float[] _btnAnim = new float[11]; // 1 prev, 2 play, 3 next, 4 volIcon, 5 shuffle, 6 repeat, 7 settings, 8 lyrics, 9 pin, 10 compact
+    readonly float[] _btnAnim = new float[12]; // 1 prev, 2 play, 3 next, 4 volIcon, 5 shuffle, 6 repeat, 7 settings, 8 lyrics, 9 pin, 10 compact, 11 mixer
     int _pressedBtn;
 
     // Synced lyrics state
@@ -132,19 +153,19 @@ sealed partial class FlyoutForm : Form
     int _hoverBtn; // 1..10
 
     // Layout rects
-    Rectangle _headerRect, _sourceChipRect, _cover, _coverGlowBounds, _coverShadowRect;
+    Rectangle _headerRect, _sourceChipRect, _cover;
     Rectangle _title, _artist, _titleArtistRect, _lyricsBtn, _actionsRect;
     Rectangle _lyricsViewport, _lyricsHeaderRect, _lyricsCloseRect, _lyricsMinusRect, _lyricsOffsetRect, _lyricsPlusRect;
     Rectangle _progBase, _progHit, _times, _progSectionRect;
     Rectangle _shuffle, _prev, _play, _next, _repeat, _transportRect;
-    Rectangle _volIcon, _volSliderBase, _volHit, _volText, _volTarget, _volSectionRect;
+    Rectangle _volIcon, _volSliderBase, _volHit, _volText, _volTarget, _mixerBtn, _volSectionRect;
     Rectangle _settingsBtn, _pinBtn, _compactBtn;
     bool _lastCompact;
 
     bool IsCompact => _bar.Settings.CompactFlyout;
 
-    // Fonts (properly disposed)
-    readonly Font _fTitle, _fArtist, _fSmall, _fTiny, _fLyricActive, _fLyric, _fIconTiny, _fIconSmall, _fIcon, _fIconBig, _fIconHuge;
+    // Fonts (4 clean text steps + tabular mono for timecodes/percentages)
+    readonly Font _fTitle, _fArtist, _fSmall, _fTiny, _fMono, _fLyricActive, _fLyric, _fIconTiny, _fIconSmall, _fIcon, _fIconBig, _fIconHuge;
 
     bool IsCrystalGlass => _backdropActive && _bar.Settings.Backdrop == BackdropMode.Glass;
 
@@ -164,12 +185,13 @@ sealed partial class FlyoutForm : Form
         KeyPreview = true;
         BackColor = bar.Bg;
 
-        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Display Semibold", "Segoe UI Semibold", "Segoe UI" }, 14.5f);
-        _fArtist = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 10f);
-        _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small", "Segoe UI" }, 8.75f);
-        _fTiny = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.5f);
-        _fLyricActive = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 10.75f);
-        _fLyric = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 9.75f);
+        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Display Semibold", "Segoe UI Semibold", "Segoe UI" }, 13.5f);
+        _fArtist = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 9.5f);
+        _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small", "Segoe UI" }, 8.5f);
+        _fTiny = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.25f);
+        _fMono = ThemeAndGraphics.PickMonoFont(8.25f);
+        _fLyricActive = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 10.5f);
+        _fLyric = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 9.5f);
         var icons = new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" };
         _fIconTiny = ThemeAndGraphics.PickFont(icons, 7.5f);
         _fIconSmall = ThemeAndGraphics.PickFont(icons, 10f);
@@ -277,7 +299,7 @@ sealed partial class FlyoutForm : Form
         Media.SessionsListChanged -= OnSessionsListChanged;
     }
 
-    Size ComputeDesiredSize() => IsCompact ? new Size(P(396), P(176)) : new Size(P(336), P(588));
+    Size ComputeDesiredSize() => IsCompact ? new Size(P(400), P(176)) : new Size(P(336), P(584));
 
     Rectangle ComputeAnchoredBounds(bool keepPinnedLoc)
     {
@@ -396,6 +418,10 @@ sealed partial class FlyoutForm : Form
         EnsureLayout();
         _displayProgFrac = GetTargetProgFrac();
         _progInit = Media.Duration > TimeSpan.Zero;
+        _flyTrackKey = Media.HasSession ? $"{Media.Title}|{GetSubtitleText()}" : "";
+        _trackSlideAnim = 1f;
+        if (Media.Playing && _bar.Settings.VinylCover && _vinylVelocity < 1f)
+            _vinylVelocity = 18f;
 
         AttachEvents();
 
@@ -492,7 +518,8 @@ sealed partial class FlyoutForm : Form
     {
         if (_closing || IsDisposed || !Visible) return;
         _closing = true;
-        _viz.Stop();
+        CloseMixerPopup();
+        Viz.SetConsumer(AudioVisualizer.ConsumerFlyout, false);
         CancelLyricsRequest();
         if (!IsHandleCreated) { CompleteHide(); return; }
         StartAnim(false);
@@ -500,10 +527,12 @@ sealed partial class FlyoutForm : Form
 
     void CompleteHide()
     {
+        CloseMixerPopup();
         _anim.Stop();
         _timer.Stop();
         _fxTimer.Stop();
-        _viz.Stop();
+        ReleaseFxHighResTimer();
+        Viz.SetConsumer(AudioVisualizer.ConsumerFlyout, false);
         CancelLyricsRequest();
         DetachEvents();
         _closing = false;
@@ -524,10 +553,10 @@ sealed partial class FlyoutForm : Form
     internal void InvalidateAudioOnDeviceChange()
     {
         if (IsDisposed) return;
+        _mixerPopup?.NotifyAudioDeviceChanged();
         if (IsShown)
         {
             EnsureVolumeAsync(force: true);
-            _viz.RestartIfRunning();
         }
         else
         {
@@ -568,10 +597,12 @@ sealed partial class FlyoutForm : Form
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
         base.OnFormClosed(e);
+        CloseMixerPopup();
         _timer.Stop();
         _anim.Stop();
         _fxTimer.Stop();
-        _viz.Stop();
+        ReleaseFxHighResTimer();
+        Viz.SetConsumer(AudioVisualizer.ConsumerFlyout, false);
         CancelLyricsRequest();
         DetachEvents();
     }
@@ -640,6 +671,10 @@ sealed partial class FlyoutForm : Form
             case Keys.C:
                 e.Handled = true;
                 ToggleCompactMode();
+                break;
+            case Keys.V:
+                e.Handled = true;
+                ToggleAudioMixer();
                 break;
         }
     }
@@ -735,6 +770,43 @@ sealed partial class FlyoutForm : Form
             Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
         }
         catch { }
+    }
+
+    void ToggleAudioMixer()
+    {
+        if (IsDisposed || _closing) return;
+        if (_mixerPopup is { IsDisposed: false, Visible: true })
+        {
+            CloseMixerPopup();
+            return;
+        }
+
+        _popupMenuOpen = true;
+        if (_mixerPopup is null or { IsDisposed: true })
+        {
+            var mp = new AudioMixerPopup(_bar, this);
+            mp.PopupClosed += () =>
+            {
+                _popupMenuOpen = false;
+                if (!IsDisposed && Visible && !_closing)
+                {
+                    Invalidate(_volSectionRect);
+                    EnsureVolumeAsync(force: false, syncExisting: true);
+                }
+            };
+            _mixerPopup = mp;
+        }
+
+        var anchor = PointToScreen(new Point(_mixerBtn.Left + _mixerBtn.Width / 2, _mixerBtn.Top));
+        _mixerPopup.ShowNear(anchor, Bounds);
+        Invalidate(_volSectionRect);
+    }
+
+    void CloseMixerPopup()
+    {
+        if (_mixerPopup is { IsDisposed: false, Visible: true })
+            _mixerPopup.ClosePopup();
+        _popupMenuOpen = false;
     }
 
     void ShowAudioDeviceMenu()
@@ -1032,6 +1104,19 @@ sealed partial class FlyoutForm : Form
     void OnMediaState()
     {
         if (IsDisposed) return;
+
+        string sub = GetSubtitleText();
+        string nextKey = Media.HasSession ? $"{Media.Title}|{sub}" : "";
+        if (!string.IsNullOrEmpty(_flyTrackKey) && !string.Equals(_flyTrackKey, nextKey, StringComparison.Ordinal) && Visible)
+        {
+            int sep = _flyTrackKey.IndexOf('|');
+            _prevFlyTitle = sep >= 0 ? _flyTrackKey[..sep] : _flyTrackKey;
+            _prevFlySub = sep >= 0 ? _flyTrackKey[(sep + 1)..] : "";
+            _trackSlideDir = Media.LastSkipDirection;
+            _trackSlideAnim = 0f;
+        }
+        _flyTrackKey = nextKey;
+
         _titleMarquee = 0;
         _artistMarquee = 0;
         _titleMarqueePauseSec = 0.30f;
@@ -1101,7 +1186,7 @@ sealed partial class FlyoutForm : Form
     {
         if (IsDisposed || _closing) return;
         EnsureVolumeAsync(force: true);
-        _viz.RestartIfRunning();
+        _mixerPopup?.NotifyAudioDeviceChanged();
     }
 
     void OnAccentChanged()
@@ -1112,10 +1197,8 @@ sealed partial class FlyoutForm : Form
 
     void SyncVisualizerState()
     {
-        if (_bar.Settings.ShowVisualizer && Media.Playing && !_closing)
-            _viz.Start();
-        else
-            _viz.Stop();
+        bool needAudio = _bar.Settings.ShowVisualizer && Media.Playing && !_closing && Visible;
+        Viz.SetConsumer(AudioVisualizer.ConsumerFlyout, needAudio);
     }
 
     void OnTick(object? sender, EventArgs e)
@@ -1177,6 +1260,12 @@ sealed partial class FlyoutForm : Form
         if (_bar.Settings.ShowVisualizer && (Media.Playing || _vizHadEnergy) && _lyricsFadeAnim < 0.98f)
             return true;
 
+        if (_bar.Settings.VinylCover && (Media.Playing || _vinylVelocity > 0.15f))
+            return true;
+
+        if (_trackSlideAnim < 0.995f)
+            return true;
+
         EnsureTitleCaches();
         bool titleOver = _title.Width > 0 && _cachedTitleWidth > _title.Width + 2;
         bool subOver = _artist.Width > 0 && _cachedSubtitleWidth > _artist.Width + 2;
@@ -1212,10 +1301,31 @@ sealed partial class FlyoutForm : Form
         return false;
     }
 
+    void ReleaseFxHighResTimer()
+    {
+        if (_hiResTimerHeld)
+        {
+            _hiResTimerHeld = false;
+            NativeMethods.ReleaseHighResTimer();
+        }
+    }
+
     void EnsureFxTimer()
     {
         if (NeedsFxTimer())
         {
+            int interval = NativeMethods.GetFrameIntervalMs(Screen.FromControl(this));
+            if (_fxTimer.Interval != interval)
+                _fxTimer.Interval = interval;
+            if (interval < 15 && !_hiResTimerHeld)
+            {
+                _hiResTimerHeld = true;
+                NativeMethods.AcquireHighResTimer();
+            }
+            else if (interval >= 15 && _hiResTimerHeld)
+            {
+                ReleaseFxHighResTimer();
+            }
             if (!_fxTimer.Enabled)
             {
                 _fxSw.Restart();
@@ -1225,6 +1335,7 @@ sealed partial class FlyoutForm : Form
         else
         {
             if (_fxTimer.Enabled) _fxTimer.Stop();
+            ReleaseFxHighResTimer();
         }
     }
 
@@ -1249,26 +1360,23 @@ sealed partial class FlyoutForm : Form
         float dt = Math.Clamp((float)_fxSw.Elapsed.TotalSeconds, 0.001f, 0.05f);
         _fxSw.Restart();
 
-        // Spectrum visualizer (~30 FPS)
+        // Spectrum visualizer (runs at monitor Hz when Direct2D GPU is active, ~30 FPS on GDI+)
         if (_bar.Settings.ShowVisualizer && _lyricsFadeAnim < 0.98f)
         {
             _vizAccumSec += dt;
-            if (_vizAccumSec >= 0.032f)
+            float vizStep = UseDirect2D ? 0.014f : 0.030f;
+            if (_vizAccumSec >= vizStep)
             {
                 _vizAccumSec = 0f;
                 bool hasEnergy = false;
-                _viz.Sample(_vizBands, _vizPeaks, Media.Playing);
+                Viz.Sample(_vizBands, _vizPeaks, Media.Playing);
                 for (int i = 0; i < _vizBands.Length; i++)
                     if (_vizBands[i] > 0.008f || _vizPeaks[i] > 0.008f) { hasEnergy = true; break; }
-
-                // Low-end bass energy for AmbientPulse style
-                float bass = (_vizBands[0] * 1.15f + _vizBands[1] * 1.1f + _vizBands[2] + _vizBands[3] * 0.8f + _vizBands[4] * 0.6f) / 4.65f;
-                _pulseEnergy = _pulseEnergy * 0.55f + Math.Clamp(bass, 0f, 1f) * 0.45f;
 
                 if (hasEnergy || _vizHadEnergy)
                 {
                     _vizHadEnergy = hasEnergy;
-                    if (_bar.Settings.VisualizerStyle == VisualizerStyle.AmbientPulse)
+                    if (_bar.Settings.VinylCover)
                         Invalidate(_cover);
                     else
                         Invalidate(new Rectangle(_cover.X, _cover.Bottom - P(68), _cover.Width, P(68)));
@@ -1278,8 +1386,31 @@ sealed partial class FlyoutForm : Form
         else if (_vizHadEnergy)
         {
             _vizHadEnergy = false;
-            _pulseEnergy = 0f;
             Invalidate(_cover);
+        }
+
+        // Vinyl turntable smooth spin with inertia on play/pause
+        if (_bar.Settings.VinylCover)
+        {
+            float targetVel = Media.Playing ? 34f : 0f;
+            float vDiff = targetVel - _vinylVelocity;
+            if (Math.Abs(vDiff) > 0.08f)
+                _vinylVelocity += vDiff * ExpLerp(4.0f, dt);
+            else
+                _vinylVelocity = targetVel;
+
+            if (_vinylVelocity > 0.08f)
+            {
+                _vinylAngle = (_vinylAngle + _vinylVelocity * dt) % 360f;
+                Invalidate(_cover);
+            }
+        }
+
+        // Track text slide/fade transition
+        if (_trackSlideAnim < 1f)
+        {
+            _trackSlideAnim = Math.Min(1f, _trackSlideAnim + dt / 0.22f);
+            Invalidate(_titleArtistRect);
         }
 
         // Hover marquee for overflowing title and artist
@@ -1386,7 +1517,7 @@ sealed partial class FlyoutForm : Form
             if (StepFloat(ref _btnAnim[i], _hoverBtn == i ? 1f : 0f, 18f, dt))
             {
                 if (i == 7 || i == 8 || i == 9 || i == 10) headerDirty = true;
-                else if (i == 4) volBtnDirty = true;
+                else if (i == 4 || i == 11) volBtnDirty = true;
                 else transportDirty = true;
             }
         }
@@ -1445,7 +1576,10 @@ sealed partial class FlyoutForm : Form
         if (coverDirty) Invalidate(_cover);
 
         if (!NeedsFxTimer())
+        {
             _fxTimer.Stop();
+            ReleaseFxHighResTimer();
+        }
     }
 
 
@@ -1552,6 +1686,7 @@ sealed partial class FlyoutForm : Form
             8 => Strings.LyricsBtnTip,
             9 => _pinned ? Strings.UnpinFlyout : Strings.PinFlyout,
             10 => IsCompact ? Strings.ExpandModeTip : Strings.CompactModeTip,
+            11 => Strings.AudioMixerTip,
             _ => hSrc ? Strings.SwitchSourceTip
                 : hvt ? Strings.SwitchDeviceTip
                 : (ht && Media.HasSession) ? Strings.CopyTrackTip
@@ -1673,6 +1808,7 @@ sealed partial class FlyoutForm : Form
             case 8: ToggleLyrics(); return;
             case 9: TogglePin(); return;
             case 10: ToggleCompactMode(); return;
+            case 11: ToggleAudioMixer(); return;
         }
 
         if (_vol != null && !_volTarget.IsEmpty && _volTarget.Contains(e.Location))
@@ -1738,12 +1874,16 @@ sealed partial class FlyoutForm : Form
         if (disposing)
         {
             Interlocked.Increment(ref _volGen);
+            CloseMixerPopup();
+            if (_mixerPopup is { IsDisposed: false }) _mixerPopup.DisposePopup();
             CancelLyricsRequest();
             DetachEvents();
             _timer.Stop(); _timer.Dispose();
             _anim.Stop(); _anim.Dispose();
             _fxTimer.Stop(); _fxTimer.Dispose();
-            _viz.Dispose();
+            ReleaseFxHighResTimer();
+            Viz.SetConsumer(AudioVisualizer.ConsumerFlyout, false);
+            _d2dCover.Dispose();
             _vizPath.Dispose();
             _bgCacheBmp?.Dispose();
             _bgCacheBmp = null;
@@ -1752,6 +1892,9 @@ sealed partial class FlyoutForm : Form
             _prevCoverBmp?.Dispose();
             _prevCoverBmp = null;
             _roundedCoverSrc = null;
+            _vinylLabelBmp?.Dispose();
+            _vinylLabelBmp = null;
+            _vinylLabelSrc = null;
             PlayerBar.DisposeMenuItems(_deviceMenu.Items);
             _deviceMenu.Dispose();
             PlayerBar.DisposeMenuItems(_sourceMenu.Items);
@@ -1763,6 +1906,7 @@ sealed partial class FlyoutForm : Form
             _fArtist.Dispose();
             _fSmall.Dispose();
             _fTiny.Dispose();
+            _fMono.Dispose();
             _fLyricActive.Dispose();
             _fLyric.Dispose();
             _fIconTiny.Dispose();

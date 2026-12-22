@@ -10,7 +10,7 @@ sealed class TrackToastForm : Form
     enum ToastMode { Track, Volume }
 
     readonly PlayerBar _bar;
-    readonly Font _fTitle, _fSub, _fMeta, _fIcon;
+    readonly Font _fTitle, _fSub, _fMeta, _fMono, _fIcon;
 
     ToastMode _mode = ToastMode.Track;
     bool _lastLight;
@@ -59,10 +59,11 @@ sealed class TrackToastForm : Form
         DoubleBuffered = true;
         BackColor = bar.Bg;
 
-        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 10f);
+        _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 9.75f);
         _fSub = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 8.75f);
-        _fMeta = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 7.75f);
-        _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 13f);
+        _fMeta = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small", "Segoe UI" }, 8f);
+        _fMono = ThemeAndGraphics.PickMonoFont(8.25f);
+        _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 12f);
 
         _animTimer.Tick += OnAnimTick;
     }
@@ -152,7 +153,7 @@ sealed class TrackToastForm : Form
         UpdateRoundedCover(cover);
         _holdDurationMs = 2600;
 
-        PresentToast(P(320), P(74), wasVisibleSameMode);
+        PresentToast(P(320), P(72), wasVisibleSameMode);
     }
 
     public void UpdateCoverIfShowing(string trackKey, Bitmap? cover)
@@ -178,7 +179,7 @@ sealed class TrackToastForm : Form
         }
         _holdDurationMs = 1500;
 
-        PresentToast(P(268), P(62), wasVisibleSameMode);
+        PresentToast(P(268), P(64), wasVisibleSameMode);
     }
 
     void PresentToast(int w, int h, bool keepCurrentPosition)
@@ -217,7 +218,7 @@ sealed class TrackToastForm : Form
 
     void UpdateRoundedCover(Bitmap? src)
     {
-        int size = P(52);
+        int size = P(48);
         if (src == null || size <= 0)
         {
             _coverSrc = null;
@@ -241,7 +242,7 @@ sealed class TrackToastForm : Form
         cg.SmoothingMode = SmoothingMode.AntiAlias;
         cg.PixelOffsetMode = PixelOffsetMode.HighQuality;
         cg.InterpolationMode = InterpolationMode.HighQualityBilinear;
-        ThemeAndGraphics.FillBitmapRounded(cg, src, new Rectangle(0, 0, size, size), P(9));
+        ThemeAndGraphics.FillBitmapRounded(cg, src, new Rectangle(0, 0, size, size), P(6));
     }
 
     void OnAnimTick(object? sender, EventArgs e)
@@ -317,34 +318,25 @@ sealed class TrackToastForm : Form
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
-        Color accent = _bar.Accent, accent2 = _bar.Accent2, fg = _bar.Fg, fg2 = _bar.Fg2;
+        Color accent = _bar.Accent, fg = _bar.Fg, fg2 = _bar.Fg2;
         bool light = _bar.Light;
         bool crystalGlass = IsCrystalGlass;
-
-        // Ambient blurred cover backdrop in Track mode
-        if (_mode == ToastMode.Track && _bar.Settings.BlurredCoverBackdrop && _coverSrc != null)
-            ThemeAndGraphics.DrawBlurredCoverBackdrop(g, _coverSrc, new Rectangle(0, 0, Width, Height), light, _backdropActive);
-
-        // Soft left accent tint
-        var tintRect = new Rectangle(0, 0, Math.Min(Width, P(170)), Height);
-        using (var lg = new LinearGradientBrush(tintRect, Color.FromArgb(light ? 24 : 36, accent), Color.FromArgb(0, accent), 0f))
-            g.FillRectangle(lg, tintRect);
 
         if (crystalGlass)
             ThemeAndGraphics.DrawCrystalGlassOverlay(g, new Rectangle(0, 0, Width, Height), light);
 
         if (_mode == ToastMode.Track)
-            DrawTrackToast(g, accent, accent2, fg, fg2, light);
+            DrawTrackToast(g, accent, fg, fg2, light);
         else
-            DrawVolumeToast(g, accent, accent2, fg, fg2, light);
+            DrawVolumeToast(g, accent, fg, fg2, light);
 
-        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), accent, light, crystalGlass);
+        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), light, crystalGlass);
     }
 
-    void DrawTrackToast(Graphics g, Color accent, Color accent2, Color fg, Color fg2, bool light)
+    void DrawTrackToast(Graphics g, Color accent, Color fg, Color fg2, bool light)
     {
-        int pad = P(11);
-        int cs = P(52);
+        int pad = P(12);
+        int cs = P(48);
         var coverRect = new Rectangle(pad, (Height - cs) / 2, cs, cs);
 
         if (_coverRounded != null)
@@ -353,83 +345,85 @@ sealed class TrackToastForm : Form
         }
         else
         {
-            using var p = ThemeAndGraphics.RoundRect(coverRect, P(9));
-            using var br = new LinearGradientBrush(coverRect, Color.FromArgb(72, accent), Color.FromArgb(42, accent2), 135f);
+            using var p = ThemeAndGraphics.RoundRect(coverRect, P(6));
+            using var br = new SolidBrush(Color.FromArgb(light ? 16 : 24, fg));
             g.FillPath(br, p);
-            ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, coverRect, accent,
+            ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, coverRect, fg2,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, light);
         }
 
-        int tx = coverRect.Right + P(11);
+        int tx = coverRect.Right + P(12);
         int tw = Math.Max(40, Width - tx - pad);
         int dotSz = P(5);
-        int metaY = coverRect.Y + P(1);
-        using (var dbr = new SolidBrush(ThemeAndGraphics.Mix(accent, Color.LimeGreen, 0.3)))
+        int metaY = coverRect.Y;
+        Color dotCol = light ? Color.FromArgb(24, 148, 72) : Color.FromArgb(72, 206, 124);
+        using (var dbr = new SolidBrush(dotCol))
             g.FillEllipse(dbr, tx, metaY + P(4), dotSz, dotSz);
 
-        var metaRect = new Rectangle(tx + dotSz + P(5), metaY, Math.Max(20, tw - dotSz - P(5)), P(13));
+        var metaRect = new Rectangle(tx + dotSz + P(6), metaY, Math.Max(20, tw - dotSz - P(6)), P(14));
         string appLabel = string.IsNullOrEmpty(_appName) ? "MicroBeat" : _appName;
-        ThemeAndGraphics.DrawText(g, appLabel, _fMeta, metaRect, ThemeAndGraphics.Mix(accent, fg, light ? 0.3 : 0.45),
+        ThemeAndGraphics.DrawText(g, appLabel, _fMeta, metaRect, fg2,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
             _backdropActive, light);
 
-        var titleRect = new Rectangle(tx, metaRect.Bottom + P(1), tw, P(19));
+        var titleRect = new Rectangle(tx, metaRect.Bottom, tw, P(18));
         ThemeAndGraphics.DrawText(g, _title, _fTitle, titleRect, fg,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
-            _backdropActive, light, dropShadow: true);
+            _backdropActive, light);
 
         if (!string.IsNullOrEmpty(_artist))
         {
-            var artistRect = new Rectangle(tx, titleRect.Bottom, tw, P(17));
+            var artistRect = new Rectangle(tx, titleRect.Bottom, tw, P(16));
             ThemeAndGraphics.DrawText(g, _artist, _fSub, artistRect, fg2,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
                 _backdropActive, light);
         }
 
-        // Subtle shrinking bottom lifetime bar
+        // Subtle shrinking bottom lifetime line
         if (!_hiding && _holdDurationMs > 0)
         {
             float frac = 1f - Math.Clamp((Environment.TickCount64 - _showStartTick) / (float)_holdDurationMs, 0f, 1f);
             int barW = (int)Math.Round((Width - P(16)) * frac);
             if (barW > 2)
             {
-                using var br = new SolidBrush(Color.FromArgb(light ? 130 : 165, accent));
-                g.FillRectangle(br, P(8), Height - P(3), barW, P(2));
+                using var br = new SolidBrush(Color.FromArgb(light ? 110 : 140, accent));
+                g.FillRectangle(br, P(8), Height - P(2), barW, P(2));
             }
         }
     }
 
-    void DrawVolumeToast(Graphics g, Color accent, Color accent2, Color fg, Color fg2, bool light)
+    void DrawVolumeToast(Graphics g, Color accent, Color fg, Color fg2, bool light)
     {
         float vol = Math.Clamp(_volDisplay, 0f, 1f);
         string glyph = vol <= 0.001f ? "\uE74F" : vol < 0.34f ? "\uE993" : vol < 0.67f ? "\uE994" : "\uE995";
 
         int pad = P(12);
-        int icSz = P(34);
+        int icSz = P(32);
         var icRect = new Rectangle(pad, (Height - icSz) / 2, icSz, icSz);
-        using (var br = new SolidBrush(Color.FromArgb(light ? 26 : 36, accent)))
-            g.FillEllipse(br, icRect);
-        ThemeAndGraphics.DrawText(g, glyph, _fIcon, icRect, vol <= 0.001f ? fg2 : accent,
+        using (var p = ThemeAndGraphics.RoundRect(icRect, P(6)))
+        using (var br = new SolidBrush(Color.FromArgb(light ? 14 : 20, fg)))
+            g.FillPath(br, p);
+        ThemeAndGraphics.DrawText(g, glyph, _fIcon, icRect, vol <= 0.001f ? fg2 : fg,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, light);
 
-        int rx = icRect.Right + P(10);
+        int rx = icRect.Right + P(12);
         int rw = Math.Max(40, Width - rx - pad);
         int topY = P(12);
         int pctW = P(38);
-        var lblRect = new Rectangle(rx, topY, Math.Max(20, rw - pctW - P(4)), P(17));
-        var pctRect = new Rectangle(rx + rw - pctW, topY, pctW, P(17));
+        var lblRect = new Rectangle(rx, topY, Math.Max(20, rw - pctW - P(4)), P(18));
+        var pctRect = new Rectangle(rx + rw - pctW, topY, pctW, P(18));
 
         ThemeAndGraphics.DrawText(g, _volLabel, _fTitle, lblRect, fg,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
-            _backdropActive, light, dropShadow: true);
-        ThemeAndGraphics.DrawText(g, $"{(int)Math.Round(vol * 100)}%", _fSub, pctRect, fg2,
+            _backdropActive, light);
+        ThemeAndGraphics.DrawText(g, $"{(int)Math.Round(vol * 100)}%", _fMono, pctRect, fg2,
             TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding,
             _backdropActive, light);
 
-        int barH = Math.Max(5, P(5));
-        var barRect = new Rectangle(rx, Height - P(17), rw, barH);
+        int barH = Math.Max(4, P(4));
+        var barRect = new Rectangle(rx, Height - P(16), rw, barH);
         using (var tp = ThemeAndGraphics.RoundRect(barRect, barH / 2))
-        using (var tbr = new SolidBrush(Color.FromArgb(light ? 42 : 56, fg)))
+        using (var tbr = new SolidBrush(Color.FromArgb(light ? 30 : 38, fg)))
             g.FillPath(tbr, tp);
 
         int fw = (int)Math.Round(barRect.Width * vol);
@@ -437,7 +431,7 @@ sealed class TrackToastForm : Form
         {
             var fillRect = new Rectangle(barRect.X, barRect.Y, Math.Max(barH, fw), barH);
             using var fp = ThemeAndGraphics.RoundRect(fillRect, barH / 2);
-            using var fbr = new LinearGradientBrush(barRect, accent, ThemeAndGraphics.Mix(accent, accent2, 0.35), 0f);
+            using var fbr = new SolidBrush(accent);
             g.FillPath(fbr, fp);
         }
     }
@@ -454,6 +448,7 @@ sealed class TrackToastForm : Form
             _fTitle.Dispose();
             _fSub.Dispose();
             _fMeta.Dispose();
+            _fMono.Dispose();
             _fIcon.Dispose();
         }
         base.Dispose(disposing);

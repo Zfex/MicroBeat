@@ -186,31 +186,26 @@ sealed partial class FlyoutForm
         using var clipPath = ThemeAndGraphics.RoundRect(_cover, radius);
         g.SetClip(clipPath);
 
-        // Dark scrim over cover art for contrast
-        using (var scrim = new LinearGradientBrush(
-            _cover,
-            Color.FromArgb((int)(216 * alpha), 12, 13, 18),
-            Color.FromArgb((int)(228 * alpha), 10, 10, 15),
-            90f))
-        {
+        // Dark scrim over cover art for contrast (quiet neutral, no accent top blob)
+        using (var scrim = new SolidBrush(Color.FromArgb((int)(224 * alpha), 14, 14, 18)))
             g.FillRectangle(scrim, _cover);
-        }
 
-        // Soft accent glow at top of lyrics pane
-        var topAccent = new Rectangle(_cover.X, _cover.Y, _cover.Width, P(90));
-        using (var ag = new LinearGradientBrush(topAccent, Color.FromArgb((int)(65 * alpha), accent), Color.FromArgb(0, accent), 90f))
-            g.FillRectangle(ag, topAccent);
-
-        // Header label + optional Synced dot + timing offset (-0.5s / 0.0s / +0.5s) + Close X
+        // Header label + drawn synced status dot + timing offset (-0.5s / 0.0s / +0.5s) + Close X
         Color hdrCol = Color.FromArgb((int)(215 * alpha), 240, 240, 246);
         bool hasSynced = _lyricsResult is { Found: true, IsSynced: true };
-        string hdrText = hasSynced
-            ? $"●  {Strings.LyricsTitle}"
-            : Strings.LyricsTitle;
+        int hdrTextX = _lyricsHeaderRect.X;
+        if (hasSynced)
+        {
+            int dotSz = P(5);
+            int dotY = _lyricsHeaderRect.Y + (_lyricsHeaderRect.Height - dotSz) / 2;
+            using var dbr = new SolidBrush(Color.FromArgb((int)(235 * alpha), 72, 206, 124));
+            g.FillEllipse(dbr, hdrTextX, dotY, dotSz, dotSz);
+            hdrTextX += dotSz + P(6);
+        }
         var hdrLabelRect = hasSynced
-            ? new Rectangle(_lyricsHeaderRect.X, _lyricsHeaderRect.Y, Math.Max(20, _lyricsMinusRect.Left - _lyricsHeaderRect.X - P(6)), _lyricsHeaderRect.Height)
+            ? new Rectangle(hdrTextX, _lyricsHeaderRect.Y, Math.Max(20, _lyricsMinusRect.Left - hdrTextX - P(6)), _lyricsHeaderRect.Height)
             : _lyricsHeaderRect;
-        ThemeAndGraphics.DrawText(g, hdrText, _fTiny, hdrLabelRect, hdrCol,
+        ThemeAndGraphics.DrawText(g, Strings.LyricsTitle, _fTiny, hdrLabelRect, hdrCol,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding,
             alphaSafe: true, isLight: false, dropShadow: false);
 
@@ -220,15 +215,14 @@ sealed partial class FlyoutForm
             string offTxt = offMs == 0 ? "0.0s" : (offMs > 0 ? $"+{offMs / 1000.0:0.0}s" : $"{offMs / 1000.0:0.0}s");
             var cfCenter = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
 
-            // Unified frosted glass mini-capsule around [- | 0.0s | +]
             var capsule = Rectangle.Union(_lyricsMinusRect, _lyricsPlusRect);
-            using (var capPath = ThemeAndGraphics.RoundRect(capsule, capsule.Height / 2))
+            using (var capPath = ThemeAndGraphics.RoundRect(capsule, P(6)))
             {
-                using var capBg = new SolidBrush(Color.FromArgb((int)(28 * alpha), Color.White));
+                using var capBg = new SolidBrush(Color.FromArgb((int)(24 * alpha), Color.White));
                 g.FillPath(capBg, capPath);
                 Color capBorder = offMs != 0
                     ? Color.FromArgb((int)(140 * alpha), accent)
-                    : Color.FromArgb((int)(52 * alpha), Color.White);
+                    : Color.FromArgb((int)(42 * alpha), Color.White);
                 using var capPen = new Pen(capBorder, 1f);
                 g.DrawPath(capPen, capPath);
             }
@@ -238,12 +232,12 @@ sealed partial class FlyoutForm
                 bool hov = _hoverLyricsCtrl == ctrlId;
                 if (hov || accented)
                 {
-                    using var bp = ThemeAndGraphics.RoundRect(Rectangle.Inflate(r, -1, -1), P(7));
-                    using var bbr = new SolidBrush(Color.FromArgb((int)((hov ? 64 : 42) * alpha), accented ? accent : Color.White));
+                    using var bp = ThemeAndGraphics.RoundRect(Rectangle.Inflate(r, -1, -1), P(5));
+                    using var bbr = new SolidBrush(Color.FromArgb((int)((hov ? 56 : 38) * alpha), accented ? accent : Color.White));
                     g.FillPath(bbr, bp);
                 }
-                Color tc = accented ? ThemeAndGraphics.Mix(accent, Color.White, 0.55) : Color.FromArgb((int)((hov ? 255 : 210) * alpha), Color.White);
-                ThemeAndGraphics.DrawText(g, label, _fTiny, r, tc, cfCenter, alphaSafe: true, isLight: false);
+                Color tc = accented ? ThemeAndGraphics.Mix(accent, Color.White, 0.45) : Color.FromArgb((int)((hov ? 255 : 210) * alpha), Color.White);
+                ThemeAndGraphics.DrawText(g, label, ctrlId == 2 ? _fMono : _fTiny, r, tc, cfCenter, alphaSafe: true, isLight: false);
             }
 
             DrawOffsetPart(_lyricsMinusRect, "−", 1, false);

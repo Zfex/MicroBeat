@@ -62,6 +62,10 @@ static class Strings
     public static string LyricsBtnTip => T("Текст песни (T)", "Lyrics (T)");
     public static string CopyTrackTip => T("ЛКМ — копировать · ПКМ — найти", "Left-click to copy · Right-click to search");
     public static string SwitchDeviceTip => T("Сменить устройство вывода", "Switch audio output device");
+    public static string AudioMixerTip => T("Микшер приложений (V)", "App volume mixer (V)");
+    public static string AudioMixerTitle => T("Микшер громкости", "Volume mixer");
+    public static string AudioMixerLoading => T("Загрузка приложений…", "Loading apps…");
+    public static string AudioMixerEmpty => T("Нет активных приложений", "No active audio apps");
     public static string SwitchSourceTip => T("Источники звука / открыть приложение", "Audio sources / focus app");
     public static string LyricsOffsetMinusTip => T("Сдвиг текста −0.5 сек", "Shift lyrics −0.5s");
     public static string LyricsOffsetPlusTip => T("Сдвиг текста +0.5 сек", "Shift lyrics +0.5s");
@@ -108,12 +112,14 @@ static class Strings
 
     public static string DynamicAccent => T("Акцент из обложки", "Cover accent color");
     public static string BlurredCoverBackdrop => T("Размытая обложка в фоне", "Blurred cover backdrop");
+    public static string VinylCover => T("Виниловая пластинка", "Vinyl disc cover");
+    public static string TaskbarVisualizer => T("Мини-визуализатор на панели", "Taskbar mini-visualizer");
+    public static string HardwareAcceleration(string backend) => T($"Ускорение Direct2D ({backend})", $"Direct2D acceleration ({backend})");
     public static string CompactMiniPlayer => T("Компактный мини-плеер", "Compact mini-player");
     public static string SpectrumVisualizer => T("Спектр-визуализатор", "Spectrum visualizer");
     public static string VisualizerStyleTitle => T("Стиль визуализатора", "Visualizer style");
     public static string VisualizerBars => T("Столбики", "Bars");
     public static string VisualizerWave => T("Волна", "Wave");
-    public static string VisualizerPulse => T("Пульс", "Pulse");
     public static string MarqueeTitle => T("Бегущая строка", "Scrolling title");
     public static string TaskbarLyrics => T("Караоке-строка на панели", "Taskbar karaoke lyrics");
     public static string TrackChangeToast => T("Мини-тост при смене трека", "Now Playing toast on track change");

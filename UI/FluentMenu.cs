@@ -224,9 +224,9 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
 
         int bs = P(28);
         var badge = new Rectangle(P(10), (item.Height - bs) / 2, bs, bs);
-        using (var path = ThemeAndGraphics.RoundRect(badge, P(7)))
-        using (var lg = new LinearGradientBrush(badge, accent, ThemeAndGraphics.Mix(accent, Color.Black, 0.28), 42f))
-            g.FillPath(lg, path);
+        using (var path = ThemeAndGraphics.RoundRect(badge, P(6)))
+        using (var br = new SolidBrush(accent))
+            g.FillPath(br, path);
 
         // MicroBeat glyph inside header badge (2 beat bars + play triangle)
         using (var fgBr = new SolidBrush(Color.White))

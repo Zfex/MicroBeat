@@ -17,24 +17,24 @@ sealed partial class FlyoutForm
         else DoFullLayout();
     }
 
-    string GetSourceChipLabel()
+    int MeasureSourceChipWidth()
     {
         var sessions = Media.GetSessions();
         string app = Media.HasSession ? Media.FriendlyAppName : "MicroBeat";
-        string prefix = Media.HasSession ? (Media.Playing ? "▶ " : "⏸ ") : "";
-        string suffix = sessions.Count > 1 ? $" ({sessions.Count}) ▾" : "";
-        return prefix + app + suffix;
+        int textW = ThemeAndGraphics.MeasureTextWidth(app, _fTiny, _backdropActive);
+        int extra = P(8 + 5 + 6 + (sessions.Count > 1 ? 20 : 10));
+        return textW + extra;
     }
 
     void DoFullLayout()
     {
-        int pad = P(20), w = Width;
+        int pad = P(16), w = Width;
 
-        // Top header row: unified Source chip (left) + utility cluster [Lyrics | Compact | Pin | Settings] (right)
+        // Top header row (4px grid): Source chip (left) + utility cluster [Lyrics | Compact | Pin | Settings] (right)
         int headerY = P(12);
         int headerH = P(28);
         int btnSz = P(28);
-        int btnGap = P(5);
+        int btnGap = P(4);
         _headerRect = new Rectangle(0, headerY - P(2), w, headerH + P(4));
 
         _settingsBtn = new Rectangle(w - pad - btnSz, headerY, btnSz, btnSz);
@@ -44,60 +44,64 @@ sealed partial class FlyoutForm
         _actionsRect = _headerRect;
 
         int maxChipW = Math.Max(P(64), _lyricsBtn.Left - pad - P(8));
-        int chipTextW = ThemeAndGraphics.MeasureTextWidth(GetSourceChipLabel(), _fTiny, _backdropActive) + P(30);
-        int chipW = Math.Clamp(chipTextW, P(72), maxChipW);
+        int chipW = Math.Clamp(MeasureSourceChipWidth(), P(72), maxChipW);
         _sourceChipRect = new Rectangle(pad, headerY, chipW, headerH);
 
-        // Album art stage + ambient glow footprint + in-place lyrics viewport & timing offset controls
-        int coverY = headerY + headerH + P(10);
+        // Album art stage + in-place lyrics viewport
+        int coverY = headerY + headerH + P(12);
         int coverSize = w - 2 * pad;
         _cover = new Rectangle(pad, coverY, coverSize, coverSize);
-        _coverShadowRect = Rectangle.Inflate(_cover, P(16), P(18));
-        _coverGlowBounds = Rectangle.Inflate(_cover, P(48), P(44));
-        _lyricsHeaderRect = new Rectangle(_cover.X + P(12), _cover.Y + P(8), _cover.Width - P(24), P(26));
-        _lyricsCloseRect = new Rectangle(_cover.Right - P(34), _cover.Y + P(9), P(24), P(24));
-        int ctrlY = _cover.Y + P(11);
+        _lyricsHeaderRect = new Rectangle(_cover.X + P(12), _cover.Y + P(8), _cover.Width - P(24), P(24));
+        _lyricsCloseRect = new Rectangle(_cover.Right - P(32), _cover.Y + P(8), P(24), P(24));
+        int ctrlY = _cover.Y + P(10);
         int ctrlH = P(20);
-        _lyricsPlusRect = new Rectangle(_lyricsCloseRect.Left - P(6) - P(20), ctrlY, P(20), ctrlH);
-        _lyricsOffsetRect = new Rectangle(_lyricsPlusRect.Left - P(2) - P(42), ctrlY, P(42), ctrlH);
+        _lyricsPlusRect = new Rectangle(_lyricsCloseRect.Left - P(8) - P(20), ctrlY, P(20), ctrlH);
+        _lyricsOffsetRect = new Rectangle(_lyricsPlusRect.Left - P(2) - P(44), ctrlY, P(44), ctrlH);
         _lyricsMinusRect = new Rectangle(_lyricsOffsetRect.Left - P(2) - P(20), ctrlY, P(20), ctrlH);
-        _lyricsViewport = new Rectangle(_cover.X + P(10), _cover.Y + P(36), _cover.Width - P(20), _cover.Height - P(46));
+        _lyricsViewport = new Rectangle(_cover.X + P(12), _cover.Y + P(36), _cover.Width - P(24), _cover.Height - P(48));
 
-        // Full-width Title & Artist (no side button stealing horizontal space!)
-        int infoY = _cover.Bottom + P(13);
+        // Full-width Title & Artist (4px grid)
+        int infoY = _cover.Bottom + P(12);
         int textW = w - 2 * pad;
-        _title = new Rectangle(pad, infoY, textW, P(28));
-        _artist = new Rectangle(pad, infoY + P(28), textW, P(21));
+        _title = new Rectangle(pad, infoY, textW, P(24));
+        _artist = new Rectangle(pad, infoY + P(24), textW, P(20));
         _titleArtistRect = Rectangle.Union(_title, _artist);
 
-        // Interactive seekbar + hover/scrub time preview tooltip zone + timestamps
-        int progY = _artist.Bottom + P(14);
-        _progBase = new Rectangle(pad, progY, w - 2 * pad, P(6));
-        _progHit = new Rectangle(pad - P(6), progY - P(10), w - 2 * pad + P(12), P(26));
-        _times = new Rectangle(pad, progY + P(10), w - 2 * pad, P(17));
-        _progSectionRect = new Rectangle(0, progY - P(36), w, _times.Bottom - (progY - P(36)) + P(6));
+        // Interactive seekbar + hover time preview + mono timestamps
+        int progY = _artist.Bottom + P(16);
+        _progBase = new Rectangle(pad, progY, w - 2 * pad, P(4));
+        _progHit = new Rectangle(pad - P(4), progY - P(10), w - 2 * pad + P(8), P(24));
+        _times = new Rectangle(pad, progY + P(10), w - 2 * pad, P(16));
+        _progSectionRect = new Rectangle(0, progY - P(32), w, _times.Bottom - (progY - P(32)) + P(4));
 
         // Transport row: Shuffle | Prev | Play | Next | Repeat
         int cy = _times.Bottom + P(32);
-        int ps = P(52), bs = P(40), ss = P(32);
+        int ps = P(48), bs = P(36), ss = P(32);
         _play = new Rectangle(w / 2 - ps / 2, cy - ps / 2, ps, ps);
-        _prev = new Rectangle(_play.Left - P(14) - bs, cy - bs / 2, bs, bs);
-        _next = new Rectangle(_play.Right + P(14), cy - bs / 2, bs, bs);
-        _shuffle = new Rectangle(_prev.Left - P(10) - ss, cy - ss / 2, ss, ss);
-        _repeat = new Rectangle(_next.Right + P(10), cy - ss / 2, ss, ss);
-        _transportRect = new Rectangle(0, _play.Top - P(14), w, _play.Height + P(28));
+        _prev = new Rectangle(_play.Left - P(12) - bs, cy - bs / 2, bs, bs);
+        _next = new Rectangle(_play.Right + P(12), cy - bs / 2, bs, bs);
+        _shuffle = new Rectangle(_prev.Left - P(8) - ss, cy - ss / 2, ss, ss);
+        _repeat = new Rectangle(_next.Right + P(8), cy - ss / 2, ss, ss);
+        _transportRect = new Rectangle(0, _play.Top - P(8), w, _play.Height + P(16));
 
-        // Volume row and audio output selector
-        int volY = _play.Bottom + P(10);
-        int vh = P(26);
+        // Volume row, audio output selector, and per-app mixer button
+        int volY = _play.Bottom + P(12);
+        int vh = P(24);
         _volIcon = new Rectangle(pad, volY, vh, vh);
-        _volText = new Rectangle(w - pad - P(38), volY, P(38), vh);
+        _volText = new Rectangle(w - pad - P(36), volY, P(36), vh);
         int sx = _volIcon.Right + P(8);
-        _volSliderBase = new Rectangle(sx, volY + (vh - P(6)) / 2, Math.Max(20, _volText.Left - P(8) - sx), P(6));
-        _volHit = Rectangle.Inflate(_volSliderBase, P(6), P(10));
-        int chipPillW = Math.Min(w - 2 * pad, P(240));
-        _volTarget = new Rectangle((w - chipPillW) / 2, volY + vh + P(4), chipPillW, P(22));
-        _volSectionRect = new Rectangle(0, volY - P(6), w, (_volTarget.Bottom - (volY - P(6))) + P(6));
+        _volSliderBase = new Rectangle(sx, volY + (vh - P(4)) / 2, Math.Max(20, _volText.Left - P(8) - sx), P(4));
+        _volHit = Rectangle.Inflate(_volSliderBase, P(4), P(10));
+        int chipH = P(24);
+        int chipY = volY + vh + P(8);
+        int mixerW = P(28);
+        int chipGap = P(8);
+        int chipPillW = Math.Min(w - 2 * pad - mixerW - chipGap, P(220));
+        int totalBottomW = chipPillW + chipGap + mixerW;
+        int startBottomX = (w - totalBottomW) / 2;
+        _volTarget = new Rectangle(startBottomX, chipY, chipPillW, chipH);
+        _mixerBtn = new Rectangle(_volTarget.Right + chipGap, chipY, mixerW, chipH);
+        _volSectionRect = new Rectangle(0, volY - P(4), w, (_volTarget.Bottom - (volY - P(4))) + P(4));
 
         if (_lyricsResult is { Found: true })
             RebuildLyricsLayout();
@@ -105,10 +109,10 @@ sealed partial class FlyoutForm
 
     void DoCompactLayout()
     {
-        int pad = P(14), w = Width;
+        int pad = P(16), w = Width;
 
         // Compact header: Source chip (left) + [Expand | Pin | Settings] (right)
-        int headerY = P(9);
+        int headerY = P(8);
         int headerH = P(24);
         int btnSz = P(24);
         int btnGap = P(4);
@@ -121,16 +125,13 @@ sealed partial class FlyoutForm
         _actionsRect = _headerRect;
 
         int maxChipW = Math.Max(P(64), _compactBtn.Left - pad - P(8));
-        int chipTextW = ThemeAndGraphics.MeasureTextWidth(GetSourceChipLabel(), _fTiny, _backdropActive) + P(18);
-        int chipW = Math.Clamp(chipTextW, P(64), maxChipW);
+        int chipW = Math.Clamp(MeasureSourceChipWidth(), P(64), maxChipW);
         _sourceChipRect = new Rectangle(pad, headerY, chipW, headerH);
 
-        // Horizontal stage: square cover left + track info, seekbar, transport & volume right
+        // Horizontal stage (4px grid): square cover left + track info, seekbar, transport & volume right
         int coverY = headerY + headerH + P(8);
-        int coverSize = Height - coverY - P(14);
+        int coverSize = Height - coverY - P(16);
         _cover = new Rectangle(pad, coverY, coverSize, coverSize);
-        _coverShadowRect = Rectangle.Inflate(_cover, P(10), P(10));
-        _coverGlowBounds = Rectangle.Inflate(_cover, P(28), P(24));
         _lyricsHeaderRect = Rectangle.Empty;
         _lyricsCloseRect = Rectangle.Empty;
         _lyricsMinusRect = Rectangle.Empty;
@@ -138,37 +139,38 @@ sealed partial class FlyoutForm
         _lyricsPlusRect = Rectangle.Empty;
         _lyricsViewport = Rectangle.Empty;
 
-        int rx = _cover.Right + P(14);
+        int rx = _cover.Right + P(16);
         int rw = Math.Max(P(120), w - rx - pad);
 
-        _title = new Rectangle(rx, coverY - P(1), rw, P(24));
-        _artist = new Rectangle(rx, _title.Bottom, rw, P(19));
+        _title = new Rectangle(rx, coverY, rw, P(24));
+        _artist = new Rectangle(rx, _title.Bottom, rw, P(20));
         _titleArtistRect = Rectangle.Union(_title, _artist);
 
-        int progY = _artist.Bottom + P(11);
-        _progBase = new Rectangle(rx, progY, rw, P(5));
-        _progHit = new Rectangle(rx - P(4), progY - P(8), rw + P(8), P(21));
-        _times = new Rectangle(rx, progY + P(7), rw, P(15));
-        _progSectionRect = new Rectangle(rx - P(6), progY - P(32), rw + P(12), _times.Bottom - (progY - P(32)) + P(4));
+        int progY = _artist.Bottom + P(12);
+        _progBase = new Rectangle(rx, progY, rw, P(4));
+        _progHit = new Rectangle(rx - P(4), progY - P(8), rw + P(8), P(20));
+        _times = new Rectangle(rx, progY + P(8), rw, P(16));
+        _progSectionRect = new Rectangle(rx - P(4), progY - P(32), rw + P(8), _times.Bottom - (progY - P(32)) + P(4));
 
-        // Bottom compact row: [Prev | Play | Next]  +  [VolIcon | VolSlider | OutputDeviceBtn]
-        int rowCy = _cover.Bottom - P(17);
-        int ps = P(34), bs = P(28);
+        // Bottom compact row: [Prev | Play | Next]  +  [VolIcon | VolSlider | Output | Mixer]
+        int rowCy = _cover.Bottom - P(16);
+        int ps = P(32), bs = P(28);
         _prev = new Rectangle(rx, rowCy - bs / 2, bs, bs);
         _play = new Rectangle(_prev.Right + P(4), rowCy - ps / 2, ps, ps);
         _next = new Rectangle(_play.Right + P(4), rowCy - bs / 2, bs, bs);
         _shuffle = Rectangle.Empty;
         _repeat = Rectangle.Empty;
-        _transportRect = Rectangle.Inflate(Rectangle.Union(_prev, Rectangle.Union(_play, _next)), P(8), P(8));
+        _transportRect = Rectangle.Inflate(Rectangle.Union(_prev, Rectangle.Union(_play, _next)), P(4), P(4));
 
         int devSz = P(24);
-        _volTarget = new Rectangle(w - pad - devSz, rowCy - devSz / 2, devSz, devSz);
+        _mixerBtn = new Rectangle(w - pad - devSz, rowCy - devSz / 2, devSz, devSz);
+        _volTarget = new Rectangle(_mixerBtn.Left - P(4) - devSz, rowCy - devSz / 2, devSz, devSz);
         int viSz = P(24);
-        _volIcon = new Rectangle(_next.Right + P(10), rowCy - viSz / 2, viSz, viSz);
+        _volIcon = new Rectangle(_next.Right + P(8), rowCy - viSz / 2, viSz, viSz);
         int vsx = _volIcon.Right + P(4);
-        int vsw = Math.Max(P(28), _volTarget.Left - P(6) - vsx);
-        _volSliderBase = new Rectangle(vsx, rowCy - P(3), vsw, P(5));
-        _volHit = Rectangle.Inflate(_volSliderBase, P(4), P(9));
+        int vsw = Math.Max(P(24), _volTarget.Left - P(4) - vsx);
+        _volSliderBase = new Rectangle(vsx, rowCy - P(2), vsw, P(4));
+        _volHit = Rectangle.Inflate(_volSliderBase, P(4), P(8));
         _volText = Rectangle.Empty;
         _volSectionRect = new Rectangle(_volIcon.Left - P(4), rowCy - P(16), w - pad - (_volIcon.Left - P(4)) + P(4), P(32));
     }
@@ -184,7 +186,8 @@ sealed partial class FlyoutForm
         _settingsBtn.Contains(p) ? 7 :
         (!_lyricsBtn.IsEmpty && Media.HasSession && _lyricsBtn.Contains(p)) ? 8 :
         _pinBtn.Contains(p) ? 9 :
-        _compactBtn.Contains(p) ? 10 : 0;
+        _compactBtn.Contains(p) ? 10 :
+        (!_mixerBtn.IsEmpty && _mixerBtn.Contains(p)) ? 11 : 0;
 
     int HitLyricsHeaderCtrl(Point p)
     {
@@ -231,7 +234,7 @@ sealed partial class FlyoutForm
     void InvalidateButtonSection(int btn)
     {
         if (btn == 7 || btn == 8 || btn == 9 || btn == 10) Invalidate(_headerRect);
-        else if (btn == 4) Invalidate(_volSectionRect);
+        else if (btn == 4 || btn == 11) Invalidate(_volSectionRect);
         else if (btn != 0) Invalidate(_transportRect);
     }
 

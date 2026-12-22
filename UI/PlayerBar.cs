@@ -15,17 +15,17 @@ sealed class PlayerBar : Form
 
     internal AppSettings Settings { get; }
     internal MediaController Media { get; }
+    internal AudioVisualizer Visualizer { get; } = new();
     internal FluentMenuRenderer MenuRenderer => _menuRenderer;
 
     // Theme & backdrop state
     bool _light;
     bool _backdropActive;
     Color _bg, _fg, _fg2, _border;
-    Color _accent, _targetAccent, _accent2, _targetAccent2;
+    Color _accent, _targetAccent;
     bool _accentInit;
 
     internal Color Accent => _accent;
-    internal Color Accent2 => _accent2;
     internal Color Bg => _bg;
     internal Color Fg => _fg;
     internal Color Fg2 => _fg2;
@@ -39,7 +39,7 @@ sealed class PlayerBar : Form
     internal event Action? AudioDeviceChanged;
 
     // Fonts & UI helpers
-    readonly Font _fTitle, _fArtist, _fSmall, _fIcon;
+    readonly Font _fTitle, _fArtist, _fSmall, _fMono, _fIcon;
     readonly NotifyIcon _tray = new();
     readonly ToolTip _tip = new();
     readonly ContextMenuStrip _menu = new();
@@ -60,11 +60,24 @@ sealed class PlayerBar : Form
     bool _hoverBar;
     bool _hoverWidget;
 
-    // Smooth 60 FPS widget hover, button hover, progress expand & adaptive narrow-mode controls
+    // Smooth widget hover, button hover, progress expand & adaptive narrow-mode controls
     float _widgetHoverAnim;
     float _barProgHoverAnim;
     float _narrowBtnsAnim = 1f;
     readonly float[] _btnHoverAnim = new float[4];
+    bool _hiResTimerHeld;
+
+    // Track change slide/fade micro-animation
+    string _trackAnimKey = "";
+    string _prevTitleText = "";
+    string _prevArtistText = "";
+    float _trackSlideAnim = 1f;
+    int _trackSlideDir = 1;
+
+    // Live WASAPI mini-visualizer levels for the taskbar bar
+    readonly float[] _barRawFft = new float[AudioVisualizer.BandCount];
+    readonly float[] _barEq = new float[4];
+    bool _barVizHadEnergy;
 
     bool IsAdaptiveNarrow => Settings.BarWidth <= 280;
 
@@ -123,7 +136,6 @@ sealed class PlayerBar : Form
     float _marqueePauseSec;
     string _cachedTitle = "";
     int _cachedTitleWidth;
-    float _eqPhase;
     float _eqAccumSec;
 
     // Timers (dynamic interval: 80ms for idle mini-EQ vs 16ms during active hover/marquee/OSD/accent/seek)
@@ -146,6 +158,7 @@ sealed class PlayerBar : Form
         _fTitle = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 9.25f);
         _fArtist = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 8.25f);
         _fSmall = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.25f);
+        _fMono = ThemeAndGraphics.PickMonoFont(8.0f);
         _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 10f);
         _menuRenderer = new FluentMenuRenderer(() => _light, () => _accent, () => DeviceDpi / 96f);
         _menuHost = new Form
@@ -360,6 +373,7 @@ sealed class PlayerBar : Form
     void OnAudioDeviceChanged()
     {
         DisposeBarVolume();
+        Visualizer.RestartIfRunning();
         if (IsDisposed || !IsHandleCreated) return;
         try
         {
@@ -406,16 +420,11 @@ sealed class PlayerBar : Form
         Color raw = (Settings.DynamicAccent && Media.CoverAccent.HasValue)
             ? Media.CoverAccent.Value
             : ThemeAndGraphics.SystemAccent();
-        Color raw2 = (Settings.DynamicAccent && Media.CoverAccent2.HasValue)
-            ? Media.CoverAccent2.Value
-            : ThemeAndGraphics.ShiftHue(raw, 32f);
         _targetAccent = ThemeAndGraphics.AdjustAccentForTheme(raw, _light);
-        _targetAccent2 = ThemeAndGraphics.AdjustAccentForTheme(raw2, _light);
 
         if (immediate || !_accentInit)
         {
             _accent = _targetAccent;
-            _accent2 = _targetAccent2;
             _accentInit = true;
             RefreshTrayIcon();
         }
@@ -441,9 +450,27 @@ sealed class PlayerBar : Form
         }
     }
 
+    void SyncBarVisualizerConsumer()
+    {
+        bool want = !IsDisposed && Settings.TaskbarVisualizer && Media.Playing && Visible;
+        Visualizer.SetConsumer(AudioVisualizer.ConsumerBar, want);
+    }
+
     void OnMediaStateChanged()
     {
         if (IsDisposed) return;
+
+        string nextKey = Media.HasSession ? $"{Media.Title}|{Media.Artist}" : "";
+        if (!string.IsNullOrEmpty(_trackAnimKey) && !string.Equals(_trackAnimKey, nextKey, StringComparison.Ordinal) && Visible)
+        {
+            int sep = _trackAnimKey.IndexOf('|');
+            _prevTitleText = sep >= 0 ? _trackAnimKey[..sep] : _trackAnimKey;
+            _prevArtistText = sep >= 0 ? _trackAnimKey[(sep + 1)..] : "";
+            _trackSlideDir = Media.LastSkipDirection;
+            _trackSlideAnim = 0f;
+        }
+        _trackAnimKey = nextKey;
+
         _marqueeOffset = 0;
         _marqueePauseSec = 0.50f;
         UpdateTargetAccent(immediate: false);
@@ -476,6 +503,7 @@ sealed class PlayerBar : Form
         MaybeShowTrackToast();
         SyncTaskbarLyrics();
         UpdatePosition();
+        SyncBarVisualizerConsumer();
         EnsureAnimTimer();
         Invalidate();
     }
@@ -658,11 +686,12 @@ sealed class PlayerBar : Form
 
     void EnsureAnimTimer()
     {
-        bool needColor = _accent != _targetAccent || _accent2 != _targetAccent2;
+        bool needColor = _accent != _targetAccent;
         bool needOsd = _osdUntilTick > Environment.TickCount64;
         bool needMarquee = ((Settings.EnableMarquee && _hoverWidget) || _marqueeOffset > 0.25f) && Visible;
-        bool needEq = Media.Playing && Visible;
+        bool needEq = Settings.TaskbarVisualizer && (Media.Playing || _barVizHadEnergy) && Visible;
         bool needCoverFade = _barCoverFade < 0.995f && Visible;
+        bool needTrackSlide = _trackSlideAnim < 0.995f && Visible;
         float wTarget = _hoverWidget ? 1f : 0f;
         float pTarget = (_hoverBar || _seeking) ? 1f : 0f;
         float nTarget = (!IsAdaptiveNarrow || _hoverWidget) ? 1f : 0f;
@@ -680,12 +709,23 @@ sealed class PlayerBar : Form
         bool needProgFast = progDiff > 0.004 || _seeking;
         bool needProg = progDiff > 0.0005;
 
-        if (needColor || needOsd || needMarquee || needEq || needProg || needCoverFade || needHover)
+        if (needColor || needOsd || needMarquee || needEq || needProg || needCoverFade || needHover || needTrackSlide)
         {
-            // Dynamic cadence: 16ms (~60 FPS) for active interaction/transitions, 80ms (~12.5 FPS) when only mini-EQ/passive progress runs
-            int desiredMs = (needColor || needOsd || needMarquee || needProgFast || needCoverFade || needHover) ? 16 : 80;
+            bool highSpeed = needColor || needOsd || needMarquee || needProgFast || needCoverFade || needHover || needTrackSlide;
+            int fastMs = NativeMethods.GetFrameIntervalMs(Screen.FromControl(this));
+            int desiredMs = highSpeed ? fastMs : (Settings.TaskbarVisualizer ? 32 : 80);
             if (_animTimer.Interval != desiredMs)
                 _animTimer.Interval = desiredMs;
+            if (highSpeed && fastMs < 15 && !_hiResTimerHeld)
+            {
+                _hiResTimerHeld = true;
+                NativeMethods.AcquireHighResTimer();
+            }
+            else if (!highSpeed && _hiResTimerHeld)
+            {
+                _hiResTimerHeld = false;
+                NativeMethods.ReleaseHighResTimer();
+            }
             if (!_animTimer.Enabled)
             {
                 _animSw.Restart();
@@ -695,6 +735,11 @@ sealed class PlayerBar : Form
         else
         {
             if (_animTimer.Enabled) _animTimer.Stop();
+            if (_hiResTimerHeld)
+            {
+                _hiResTimerHeld = false;
+                NativeMethods.ReleaseHighResTimer();
+            }
         }
     }
 
@@ -729,22 +774,11 @@ sealed class PlayerBar : Form
         _animSw.Restart();
         bool dirty = false;
 
-        // Smooth dual accent color transition (dt-based)
-        bool colorChanged = false;
-        float colorFactor = ExpLerp(12.5f, dt);
+        // Smooth accent color transition (dt-based)
         if (_accent != _targetAccent)
         {
-            _accent = StepColor(_accent, _targetAccent, colorFactor, out bool reached);
+            _accent = StepColor(_accent, _targetAccent, ExpLerp(12.5f, dt), out bool reached);
             if (reached) RefreshTrayIcon();
-            colorChanged = true;
-        }
-        if (_accent2 != _targetAccent2)
-        {
-            _accent2 = StepColor(_accent2, _targetAccent2, colorFactor, out _);
-            colorChanged = true;
-        }
-        if (colorChanged)
-        {
             AccentChanged?.Invoke();
             dirty = true;
         }
@@ -782,6 +816,12 @@ sealed class PlayerBar : Form
                 if (StepF(ref _btnHoverAnim[i], _hover == i ? 1f : 0f, 18f, dt))
                     btnHoverDirty = true;
             if (btnHoverDirty) Invalidate(_buttonsBounds);
+
+            if (_trackSlideAnim < 1f)
+            {
+                _trackSlideAnim = Math.Min(1f, _trackSlideAnim + dt / 0.25f);
+                Invalidate(_text);
+            }
         }
 
         // Cover art crossfade (200ms)
@@ -796,14 +836,51 @@ sealed class PlayerBar : Form
             }
         }
 
-        // Mini playing indicator bars (~12.5 FPS smooth without waking UI 50x/sec when idle)
-        if (Media.Playing && Visible)
+        // Real WASAPI mini-visualizer in taskbar
+        if (Settings.TaskbarVisualizer && (Media.Playing || _barVizHadEnergy) && Visible)
         {
             _eqAccumSec += dt;
-            if (_eqAccumSec >= 0.075f)
+            if (_eqAccumSec >= 0.028f)
             {
-                _eqPhase = (_eqPhase + _eqAccumSec * 25f) % 360f;
+                float stepDt = _eqAccumSec;
                 _eqAccumSec = 0f;
+
+                bool hasReal = Media.Playing && Visualizer.TryReadRawLevels(_barRawFft);
+                bool anyEnergy = false;
+                float attack = ExpLerp(22f, stepDt);
+                float decay = ExpLerp(10f, stepDt);
+
+                if (hasReal)
+                {
+                    // Aggregate 20 FFT bands into 4 crisp taskbar EQ bars + bass energy
+                    float b0 = Math.Max(_barRawFft[0], Math.Max(_barRawFft[1], _barRawFft[2]));
+                    float b1 = Math.Max(_barRawFft[3], Math.Max(_barRawFft[4], Math.Max(_barRawFft[5], _barRawFft[6])));
+                    float b2 = Math.Max(_barRawFft[7], Math.Max(_barRawFft[8], Math.Max(_barRawFft[9], _barRawFft[10])));
+                    float b3 = Math.Max(_barRawFft[12], Math.Max(_barRawFft[14], _barRawFft[16]));
+                    Span<float> targets = stackalloc float[4];
+                    targets[0] = Math.Clamp(b0 * 1.05f, 0.08f, 1f);
+                    targets[1] = Math.Clamp(b1 * 1.08f, 0.08f, 1f);
+                    targets[2] = Math.Clamp(b2 * 1.12f, 0.08f, 1f);
+                    targets[3] = Math.Clamp(b3 * 1.15f, 0.08f, 1f);
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        float k = targets[i] > _barEq[i] ? attack : decay;
+                        _barEq[i] += (targets[i] - _barEq[i]) * k;
+                        if (_barEq[i] > 0.015f) anyEnergy = true;
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        _barEq[i] *= MathF.Exp(-9f * stepDt);
+                        if (_barEq[i] < 0.01f) _barEq[i] = 0f;
+                        else anyEnergy = true;
+                    }
+                }
+
+                _barVizHadEnergy = anyEnergy;
                 Invalidate(_cRect);
                 if (Settings.TaskbarLyrics && _barLyrics is { Found: true, IsSynced: true })
                     UpdateBarLyricsActiveLine();
@@ -915,8 +992,7 @@ sealed class PlayerBar : Form
         if (_tickTimer.Interval != desiredTick) _tickTimer.Interval = desiredTick;
 
         bool collapsed = autoHide && NativeMethods.IsTaskbarCollapsed(r, tb.Screen);
-        NativeMethods.SHQueryUserNotificationState(out int st);
-        bool fullscreen = st == 2 || st == 3 || st == 4;
+        bool fullscreen = NativeMethods.IsFullscreenAppCoveringMonitor(tb);
         bool hiddenByIdle = Settings.HideWhenIdle && !Media.HasSession;
 
         if (h > w || fullscreen || hiddenByIdle || collapsed || !NativeMethods.IsWindowVisible(tb.Hwnd))
@@ -944,15 +1020,19 @@ sealed class PlayerBar : Form
         bool boundsChanged = Bounds != bounds;
         if (boundsChanged) Bounds = bounds;
 
+        if (NativeMethods.IsIconic(Handle))
+            NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNOACTIVATE);
+
         bool wasVisible = Visible;
         if (!wasVisible)
         {
             Show();
+            SyncBarVisualizerConsumer();
             EnsureAnimTimer();
         }
 
-        // Avoid redundant SetWindowPos broadcasts when already above the target taskbar
-        if (!wasVisible || boundsChanged || NativeMethods.IsWindowBehind(Handle, tb.Hwnd))
+        // Re-assert TOPMOST if dropped (e.g. Win+D / desktop focus) or pushed behind the target taskbar
+        if (!wasVisible || boundsChanged || !NativeMethods.IsTopMost(Handle) || NativeMethods.IsWindowBehind(Handle, tb.Hwnd))
         {
             NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
                 NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
@@ -986,7 +1066,13 @@ sealed class PlayerBar : Form
     {
         if (_fly is { IsDisposed: false }) _fly.CloseSafe();
         if (Visible) Hide();
+        SyncBarVisualizerConsumer();
         if (_animTimer.Enabled) _animTimer.Stop();
+        if (_hiResTimerHeld)
+        {
+            _hiResTimerHeld = false;
+            NativeMethods.ReleaseHighResTimer();
+        }
     }
 
     void BuildTrayAndMenu()
@@ -1156,6 +1242,7 @@ sealed class PlayerBar : Form
 
         if (taskbarLyrics) SyncTaskbarLyrics();
         if (hotkeys) SyncGlobalHotkeys();
+        SyncBarVisualizerConsumer();
 
         if (position)
         {
@@ -1531,13 +1618,13 @@ sealed class PlayerBar : Form
     {
         float s = DeviceDpi / 96f;
         int pad = (int)(8 * s);
-        int barZone = (int)(9 * s);
+        int barZone = (int)(8 * s);
         int contentH = Height - barZone;
-        int cs = Math.Max(16, contentH - (int)(8 * s));
+        int cs = Math.Max(16, contentH - (int)(6 * s));
         _cRect = new Rectangle(pad, (contentH - cs) / 2, cs, cs);
 
-        int ps = Math.Min((int)(26 * s), Math.Max(16, contentH - (int)(6 * s)));
-        int bs = Math.Max(14, ps - (int)(2 * s));
+        int ps = Math.Min((int)(24 * s), Math.Max(16, contentH - (int)(6 * s)));
+        int bs = Math.Max(16, ps - (int)(4 * s));
         int cy = contentH / 2;
         if (IsAdaptiveNarrow && _narrowBtnsAnim < 0.05f)
         {
@@ -1549,17 +1636,17 @@ sealed class PlayerBar : Form
         else
         {
             _next = new Rectangle(Width - pad - bs, cy - bs / 2, bs, bs);
-            _play = new Rectangle(_next.Left - ps - (int)(2 * s), cy - ps / 2, ps, ps);
-            _prev = new Rectangle(_play.Left - bs - (int)(2 * s), cy - bs / 2, bs, bs);
+            _play = new Rectangle(_next.Left - ps - (int)(4 * s), cy - ps / 2, ps, ps);
+            _prev = new Rectangle(_play.Left - bs - (int)(4 * s), cy - bs / 2, bs, bs);
             _buttonsBounds = Rectangle.Inflate(Rectangle.Union(Rectangle.Union(_prev, _play), _next), 2, 2);
         }
 
-        int tx = _cRect.Right + (int)(10 * s);
+        int tx = _cRect.Right + (int)(8 * s);
         int textRightEdge = (IsAdaptiveNarrow && _narrowBtnsAnim < 0.05f) ? _play.Left : _prev.Left;
-        _text = new Rectangle(tx, 0, Math.Max(10, textRightEdge - tx - (int)(6 * s)), contentH);
+        _text = new Rectangle(tx, 0, Math.Max(10, textRightEdge - tx - (int)(8 * s)), contentH);
 
-        int bh = Math.Max(3, (int)(3f * s));
-        _bar = new Rectangle(pad + (int)(2 * s), Height - (int)(6.5f * s) - bh / 2, Width - 2 * pad - (int)(4 * s), bh);
+        int bh = Math.Max(2, (int)Math.Round(2.5f * s));
+        _bar = new Rectangle(pad, Height - (int)(5.5f * s) - bh / 2, Width - 2 * pad, bh);
         _barHit = Rectangle.Inflate(_bar, 0, (int)(6 * s));
     }
 
@@ -1626,20 +1713,12 @@ sealed class PlayerBar : Form
 
         bool crystalGlass = _backdropActive && Settings.Backdrop == BackdropMode.Glass;
 
-        // Subtle Win11-style glass hover brighten across widget
+        // Subtle neutral hover lift across widget
         if (_widgetHoverAnim > 0.02f)
         {
-            int ha = (int)Math.Round((_light ? 22 : 14) * _widgetHoverAnim);
-            using var hbr = new SolidBrush(Color.FromArgb(ha, Color.White));
+            int ha = (int)Math.Round((_light ? 16 : 10) * _widgetHoverAnim);
+            using var hbr = new SolidBrush(Color.FromArgb(ha, _light ? Color.Black : Color.White));
             g.FillRectangle(hbr, clip);
-        }
-
-        // Subtle ambient accent tint on left side
-        var tintRect = new Rectangle(0, 0, Math.Min(Width, (int)(160 * s)), Height);
-        if (clip.IntersectsWith(tintRect))
-        {
-            using var lg = new LinearGradientBrush(tintRect, Color.FromArgb(_light ? 24 : (crystalGlass ? 28 : 36), _accent), Color.FromArgb(0, _accent), 0f);
-            g.FillRectangle(lg, tintRect);
         }
 
         if (crystalGlass)
@@ -1648,7 +1727,7 @@ sealed class PlayerBar : Form
         // Cover thumbnail and equalizer badge
         if (clip.IntersectsWith(_cRect))
         {
-            int cRad = (int)(6 * s);
+            int cRad = Math.Max(4, (int)(4 * s));
             var coverBmp = GetCachedBarCover(Media.CoverSmall ?? Media.Cover, _cRect.Width, cRad);
             if (coverBmp != null)
             {
@@ -1671,13 +1750,13 @@ sealed class PlayerBar : Form
             else
             {
                 using var path = ThemeAndGraphics.RoundRect(_cRect, cRad);
-                using var br = new SolidBrush(Color.FromArgb(65, _accent));
+                using var br = new SolidBrush(Color.FromArgb(_light ? 20 : 28, _fg));
                 g.FillPath(br, path);
-                ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, _cRect, _accent,
+                ThemeAndGraphics.DrawText(g, "\uE8D6", _fIcon, _cRect, _fg2,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, _light);
             }
 
-            if (Media.Playing)
+            if (Settings.TaskbarVisualizer && _barVizHadEnergy)
                 DrawMiniEqBadge(g, _cRect, s);
         }
 
@@ -1689,7 +1768,7 @@ sealed class PlayerBar : Form
             else DrawTrackText(g, s);
         }
 
-        // Transport controls (with 60 FPS hover glows and adaptive narrow fade)
+        // Transport controls (quiet chrome: high-contrast neutral Play button, subtle hover steps)
         if (clip.IntersectsWith(_buttonsBounds))
         {
             var cf = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
@@ -1700,58 +1779,60 @@ sealed class PlayerBar : Form
             }
 
             var playRect = _pressedBtn == 2 ? Rectangle.Inflate(_play, -1, -1) : _play;
-            var playFill = _btnHoverAnim[2] > 0.02f
-                ? ThemeAndGraphics.Mix(_accent, _light ? Color.Black : Color.White, 0.16 * _btnHoverAnim[2])
-                : _accent;
+            Color basePlay = _light ? Color.FromArgb(24, 24, 28) : Color.FromArgb(242, 242, 246);
+            Color playFill = _btnHoverAnim[2] > 0.02f
+                ? ThemeAndGraphics.Mix(basePlay, _light ? Color.FromArgb(56, 56, 62) : Color.White, 0.45 * _btnHoverAnim[2])
+                : basePlay;
             using (var br = new SolidBrush(playFill)) g.FillEllipse(br, playRect);
-            var glyph = playFill.GetBrightness() > 0.6f ? Color.FromArgb(24, 24, 24) : Color.White;
-            ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, playRect, glyph, cf, _backdropActive, playFill.GetBrightness() > 0.6f);
+            Color glyph = _light ? Color.White : Color.FromArgb(20, 20, 24);
+            ThemeAndGraphics.DrawText(g, Media.Playing ? "\uE769" : "\uE768", _fIcon, playRect, glyph, cf, _backdropActive, !_light);
         }
 
-        // Progress bar (smoothly expands height on hover/seek)
+        // Progress bar (clean single accent strip, expands smoothly on hover/seek)
         if (clip.IntersectsWith(_barHit))
         {
-            int dynH = Math.Max(3, (int)Math.Round((3f + 1.8f * _barProgHoverAnim) * s));
+            int dynH = Math.Max(2, (int)Math.Round((2.5f + 1.5f * _barProgHoverAnim) * s));
             int cyBar = _bar.Y + _bar.Height / 2;
             var dynBar = new Rectangle(_bar.X, cyBar - dynH / 2, _bar.Width, dynH);
 
             using (var track = ThemeAndGraphics.RoundRect(dynBar, dynH / 2))
-            using (var br = new SolidBrush(Color.FromArgb(_light ? 38 : 52, _fg)))
+            using (var br = new SolidBrush(Color.FromArgb(_light ? 28 : 36, _fg)))
                 g.FillPath(br, track);
 
             if (Media.Duration > TimeSpan.Zero)
             {
                 double f = Math.Clamp(_displayProgFrac, 0, 1);
                 int fw = Math.Max(dynH, (int)(dynBar.Width * f));
-                using (var fill = ThemeAndGraphics.RoundRect(new Rectangle(dynBar.X, dynBar.Y, fw, dynH), dynH / 2))
-                using (var br = new SolidBrush(_accent))
-                    g.FillPath(br, fill);
+                var fillRect = new Rectangle(dynBar.X, dynBar.Y, fw, dynH);
+                using var fill = ThemeAndGraphics.RoundRect(fillRect, dynH / 2);
+                using var br = new SolidBrush(_accent);
+                g.FillPath(br, fill);
             }
         }
 
-        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), (int)(8 * s), _accent, _light, crystalGlass);
+        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), (int)(8 * s), _light, crystalGlass);
     }
 
     void DrawMiniEqBadge(Graphics g, Rectangle cover, float s)
     {
-        int bw = (int)(13 * s);
-        int bh = (int)(10 * s);
+        const int bars = 4;
+        int barW = Math.Max(2, (int)(2 * s));
+        int gap = Math.Max(1, (int)(1.2f * s));
+        int bw = bars * barW + (bars - 1) * gap + (int)(5 * s);
+        int bh = (int)(11 * s);
         var badge = new Rectangle(cover.Right - bw - (int)(2 * s), cover.Bottom - bh - (int)(2 * s), bw, bh);
         using (var p = ThemeAndGraphics.RoundRect(badge, (int)(3 * s)))
-        using (var bg = new SolidBrush(Color.FromArgb(165, 16, 16, 20)))
+        using (var bg = new SolidBrush(Color.FromArgb(172, 14, 15, 20)))
             g.FillPath(bg, p);
 
-        double phase = _eqPhase * 0.22;
-        int barW = Math.Max(2, (int)(2 * s));
-        int gap = Math.Max(1, (int)(1.5f * s));
-        int startX = badge.X + (badge.Width - (barW * 3 + gap * 2)) / 2;
+        int startX = badge.X + (badge.Width - (barW * bars + gap * (bars - 1))) / 2;
         int maxH = badge.Height - (int)(3 * s);
 
-        using var barBr = new SolidBrush(Color.White);
-        for (int i = 0; i < 3; i++)
+        using var barBr = new SolidBrush(ThemeAndGraphics.Mix(_accent, Color.White, 0.55));
+        for (int i = 0; i < bars; i++)
         {
-            double v = 0.35 + 0.65 * Math.Abs(Math.Sin(phase + i * 1.15));
-            int h = Math.Max(2, (int)(maxH * v));
+            double v = Math.Clamp(0.18 + 0.82 * _barEq[i], 0.16, 1.0);
+            int h = Math.Max(2, (int)Math.Round(maxH * v));
             g.FillRectangle(barBr, startX + i * (barW + gap), badge.Bottom - (int)(1.5f * s) - h, barW, h);
         }
     }
@@ -1774,6 +1855,58 @@ sealed class PlayerBar : Form
         }
 
         string secondLine = activeLyric ?? Media.Artist;
+
+        if (_trackSlideAnim < 0.995f)
+        {
+            float t = Math.Clamp(_trackSlideAnim, 0f, 1f);
+            float ease = 1f - MathF.Pow(1f - t, 3f);
+            int shift = (int)Math.Round(10f * s);
+            int dir = _trackSlideDir >= 0 ? 1 : -1;
+
+            var saved = g.Save();
+            g.SetClip(_text);
+
+            // Outgoing previous track text
+            int outA = Math.Clamp((int)Math.Round(255f * (1f - ease)), 0, 255);
+            if (outA > 6 && !string.IsNullOrEmpty(_prevTitleText))
+            {
+                int ox = (int)Math.Round(-dir * shift * ease);
+                Color outFg = Color.FromArgb(outA, _fg);
+                Color outFg2 = Color.FromArgb(outA, _fg2);
+                if (string.IsNullOrEmpty(_prevArtistText))
+                {
+                    ThemeAndGraphics.DrawText(g, _prevTitleText, _fTitle, new Rectangle(_text.X + ox, 0, _text.Width, _text.Height), outFg, tf, _backdropActive, _light);
+                }
+                else
+                {
+                    ThemeAndGraphics.DrawText(g, _prevTitleText, _fTitle, new Rectangle(_text.X + ox, ty, _text.Width, lh), outFg, tf, _backdropActive, _light);
+                    ThemeAndGraphics.DrawText(g, _prevArtistText, _fArtist, new Rectangle(_text.X + ox, ty + lh, _text.Width, lh), outFg2, tf, _backdropActive, _light);
+                }
+            }
+
+            // Incoming current track text
+            int inA = Math.Clamp((int)Math.Round(255f * ease), 0, 255);
+            if (inA > 6)
+            {
+                int ix = (int)Math.Round(dir * shift * (1f - ease));
+                Color inFg = Color.FromArgb(inA, _fg);
+                Color subBase = activeLyric != null ? ThemeAndGraphics.Mix(_accent, _fg, _light ? 0.35 : 0.55) : _fg2;
+                Color inFg2 = Color.FromArgb(inA, subBase);
+                if (string.IsNullOrEmpty(secondLine))
+                {
+                    ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, new Rectangle(_text.X + ix, 0, _text.Width, _text.Height), inFg, tf, _backdropActive, _light);
+                }
+                else
+                {
+                    ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, new Rectangle(_text.X + ix, ty, _text.Width, lh), inFg, tf, _backdropActive, _light);
+                    ThemeAndGraphics.DrawText(g, secondLine, _fArtist, new Rectangle(_text.X + ix, ty + lh, _text.Width, lh), inFg2, tf, _backdropActive, _light);
+                }
+            }
+
+            g.Restore(saved);
+            return;
+        }
+
         if (string.IsNullOrEmpty(secondLine))
         {
             DrawTitleWithOptionalMarquee(g, new Rectangle(_text.X, 0, _text.Width, _text.Height), tf);
@@ -1812,7 +1945,7 @@ sealed class PlayerBar : Form
                 rect,
                 _fg,
                 _light,
-                dropShadow: true,
+                dropShadow: false,
                 scrollOffset: _marqueeOffset,
                 fadeLeft: scrolling,
                 fadeRight: true,
@@ -1821,7 +1954,7 @@ sealed class PlayerBar : Form
         }
         else
         {
-            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags, _backdropActive, _light, dropShadow: true);
+            ThemeAndGraphics.DrawText(g, Media.Title, _fTitle, rect, _fg, defaultFlags, _backdropActive, _light);
         }
     }
 
@@ -1832,10 +1965,13 @@ sealed class PlayerBar : Form
         int lh = (int)(15 * s);
         int top = (_text.Height - lh * 2) / 2;
 
-        var labelRect = new Rectangle(_text.X, top, _text.Width, lh);
-        string text = $"{_osdLabel} · {(int)Math.Round(shownVol * 100)}%";
-        ThemeAndGraphics.DrawText(g, text, _fSmall, labelRect, _fg,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, _backdropActive, _light, dropShadow: true);
+        int pctW = (int)(32 * s);
+        var labelRect = new Rectangle(_text.X, top, Math.Max(20, _text.Width - pctW - (int)(4 * s)), lh);
+        var pctRect = new Rectangle(_text.Right - pctW, top, pctW, lh);
+        ThemeAndGraphics.DrawText(g, _osdLabel, _fSmall, labelRect, _fg,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis, _backdropActive, _light);
+        ThemeAndGraphics.DrawText(g, $"{(int)Math.Round(shownVol * 100)}%", _fMono, pctRect, _fg2,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, _backdropActive, _light);
 
         int iconW = (int)(16 * s);
         var iconRect = new Rectangle(_text.X, top + lh, iconW, lh);
@@ -1909,11 +2045,13 @@ sealed class PlayerBar : Form
 
             _tickTimer.Stop(); _tickTimer.Dispose();
             _animTimer.Stop(); _animTimer.Dispose();
+            if (_hiResTimerHeld) { _hiResTimerHeld = false; NativeMethods.ReleaseHighResTimer(); }
             if (_fly is { IsDisposed: false }) _fly.DisposeFlyout();
             if (_toast is { IsDisposed: false }) { _toast.Close(); _toast.Dispose(); }
             if (_settingsForm is { IsDisposed: false }) _settingsForm.Close();
             _menuHost.Dispose();
             DisposeBarVolume();
+            Visualizer.Dispose();
             Media.Dispose();
             AppSettings.FlushPendingSave();
 
@@ -1933,6 +2071,7 @@ sealed class PlayerBar : Form
             _fTitle.Dispose();
             _fArtist.Dispose();
             _fSmall.Dispose();
+            _fMono.Dispose();
             _fIcon.Dispose();
         }
         base.Dispose(disposing);

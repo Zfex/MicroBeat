@@ -191,7 +191,7 @@ sealed class VolumeController : IDisposable
         public void OnSessionDisconnected(AudioSessionDisconnectReason disconnectReason) => owner.NotifySessionDisconnected();
     }
 
-    static string ExtractSessionProcessName(AudioSessionControl session, Dictionary<uint, string> pidCache)
+    internal static string ExtractSessionProcessName(AudioSessionControl session, Dictionary<uint, string> pidCache)
     {
         // Try parsing the exe name from the session identifier before falling back to Process.GetProcessById
         try
@@ -631,6 +631,300 @@ static class AudioOutputSwitcher
             {
                 try { Marshal.ReleaseComObject(comObj); } catch { }
             }
+        }
+    }
+}
+
+sealed record AudioMixerEntry(
+    string Key,
+    string DisplayName,
+    bool IsMaster,
+    bool IsActive,
+    float Volume,
+    bool IsMuted,
+    string ExePath);
+
+// Grouped per-application WASAPI volume mixer (Master + active/inactive app sessions)
+sealed class AudioMixerController : IDisposable
+{
+    const string MasterKey = "__master__";
+
+    sealed class SessionGroup
+    {
+        public string Key = "";
+        public string DisplayName = "";
+        public string ExePath = "";
+        public bool IsActive;
+        public readonly List<AudioSessionControl> Controls = new();
+        public readonly List<SimpleAudioVolume> Volumes = new();
+        public float PreMute = 0.5f;
+    }
+
+    readonly object _lock = new();
+    MMDevice? _dev;
+    readonly Dictionary<string, SessionGroup> _groups = new(StringComparer.OrdinalIgnoreCase);
+    float _masterPreMute = 0.5f;
+    bool _disposed;
+
+    public string DeviceName { get; private set; } = "";
+
+    public List<AudioMixerEntry> Reload()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return new List<AudioMixerEntry>();
+            DisposeSessionsLocked();
+
+            var result = new List<AudioMixerEntry>();
+            try
+            {
+                using var en = new MMDeviceEnumerator();
+                _dev = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                try { DeviceName = VolumeController.ShortenDeviceName(_dev.FriendlyName); } catch { DeviceName = ""; }
+
+                float masterVol = 0f;
+                bool masterMuted = false;
+                try
+                {
+                    masterMuted = _dev.AudioEndpointVolume.Mute;
+                    masterVol = Math.Clamp(_dev.AudioEndpointVolume.MasterVolumeLevelScalar, 0f, 1f);
+                    if (masterVol > 0.02f) _masterPreMute = masterVol;
+                }
+                catch { }
+
+                result.Add(new AudioMixerEntry(
+                    MasterKey,
+                    Strings.SystemVolume,
+                    IsMaster: true,
+                    IsActive: true,
+                    Volume: masterMuted ? 0f : masterVol,
+                    IsMuted: masterMuted,
+                    ExePath: ""));
+
+                var mgr = _dev.AudioSessionManager;
+                mgr.RefreshSessions();
+                var sessions = mgr.Sessions;
+                var pidNameCache = new Dictionary<uint, string>();
+                var pidPathCache = new Dictionary<uint, string>();
+
+                for (int i = 0; i < sessions.Count; i++)
+                {
+                    var s = sessions[i];
+                    try
+                    {
+                        if (s.IsSystemSoundsSession || s.State == AudioSessionState.AudioSessionStateExpired)
+                        {
+                            s.Dispose();
+                            continue;
+                        }
+
+                        string procName = VolumeController.ExtractSessionProcessName(s, pidNameCache);
+                        if (string.IsNullOrWhiteSpace(procName))
+                        {
+                            string disp = s.DisplayName;
+                            procName = !string.IsNullOrWhiteSpace(disp) ? disp.Trim().ToLowerInvariant() : $"app_{i}";
+                        }
+
+                        if (!_groups.TryGetValue(procName, out var grp))
+                        {
+                            string exePath = "";
+                            try
+                            {
+                                uint pid = s.GetProcessID;
+                                if (pid != 0)
+                                {
+                                    if (!pidPathCache.TryGetValue(pid, out exePath!))
+                                    {
+                                        exePath = NativeMethods.TryGetProcessExecutablePath(pid);
+                                        pidPathCache[pid] = exePath;
+                                    }
+                                }
+                            }
+                            catch { }
+
+                            string pretty = MediaController.FormatAppName(procName);
+                            if (string.IsNullOrWhiteSpace(pretty)) pretty = procName;
+
+                            grp = new SessionGroup
+                            {
+                                Key = procName,
+                                DisplayName = pretty,
+                                ExePath = exePath
+                            };
+                            _groups[procName] = grp;
+                        }
+
+                        if (s.State == AudioSessionState.AudioSessionStateActive)
+                            grp.IsActive = true;
+                        grp.Controls.Add(s);
+                        grp.Volumes.Add(s.SimpleAudioVolume);
+                    }
+                    catch
+                    {
+                        try { s.Dispose(); } catch { }
+                    }
+                }
+
+                var appEntries = new List<AudioMixerEntry>(_groups.Count);
+                foreach (var grp in _groups.Values)
+                {
+                    float maxVol = 0f;
+                    bool allMuted = grp.Volumes.Count > 0;
+                    foreach (var v in grp.Volumes)
+                    {
+                        try
+                        {
+                            maxVol = Math.Max(maxVol, Math.Clamp(v.Volume, 0f, 1f));
+                            if (!v.Mute) allMuted = false;
+                        }
+                        catch { }
+                    }
+                    if (maxVol > 0.02f) grp.PreMute = maxVol;
+                    appEntries.Add(new AudioMixerEntry(
+                        grp.Key,
+                        grp.DisplayName,
+                        IsMaster: false,
+                        IsActive: grp.IsActive,
+                        Volume: allMuted ? 0f : maxVol,
+                        IsMuted: allMuted,
+                        ExePath: grp.ExePath));
+                }
+
+                appEntries.Sort((a, b) =>
+                {
+                    int act = b.IsActive.CompareTo(a.IsActive);
+                    return act != 0 ? act : string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+                });
+                result.AddRange(appEntries);
+            }
+            catch { }
+
+            return result;
+        }
+    }
+
+    public void SetVolume(string key, float value)
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            value = Math.Clamp(value, 0f, 1f);
+            bool mute = value <= 0.001f;
+
+            try
+            {
+                if (string.Equals(key, MasterKey, StringComparison.Ordinal))
+                {
+                    if (_dev == null) return;
+                    if (!mute) _masterPreMute = value;
+                    _dev.AudioEndpointVolume.Mute = mute;
+                    if (!mute) _dev.AudioEndpointVolume.MasterVolumeLevelScalar = value;
+                    return;
+                }
+
+                if (_groups.TryGetValue(key, out var grp))
+                {
+                    if (!mute) grp.PreMute = value;
+                    foreach (var v in grp.Volumes)
+                    {
+                        try
+                        {
+                            v.Mute = mute;
+                            if (!mute) v.Volume = value;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    public (float Volume, bool Muted) ToggleMute(string key)
+    {
+        lock (_lock)
+        {
+            if (_disposed) return (0f, true);
+            try
+            {
+                if (string.Equals(key, MasterKey, StringComparison.Ordinal))
+                {
+                    if (_dev == null) return (0f, true);
+                    bool muted = _dev.AudioEndpointVolume.Mute;
+                    float raw = Math.Clamp(_dev.AudioEndpointVolume.MasterVolumeLevelScalar, 0f, 1f);
+                    if (!muted && raw > 0.001f)
+                    {
+                        _masterPreMute = raw;
+                        _dev.AudioEndpointVolume.Mute = true;
+                        return (0f, true);
+                    }
+                    float restore = raw > 0.02f ? raw : Math.Max(0.15f, _masterPreMute);
+                    _dev.AudioEndpointVolume.Mute = false;
+                    _dev.AudioEndpointVolume.MasterVolumeLevelScalar = restore;
+                    return (restore, false);
+                }
+
+                if (_groups.TryGetValue(key, out var grp))
+                {
+                    bool allMuted = true;
+                    float maxRaw = 0f;
+                    foreach (var v in grp.Volumes)
+                    {
+                        try
+                        {
+                            maxRaw = Math.Max(maxRaw, Math.Clamp(v.Volume, 0f, 1f));
+                            if (!v.Mute) allMuted = false;
+                        }
+                        catch { }
+                    }
+
+                    if (!allMuted && maxRaw > 0.001f)
+                    {
+                        grp.PreMute = maxRaw;
+                        foreach (var v in grp.Volumes)
+                            try { v.Mute = true; } catch { }
+                        return (0f, true);
+                    }
+
+                    float restore = maxRaw > 0.02f ? maxRaw : Math.Max(0.15f, grp.PreMute);
+                    foreach (var v in grp.Volumes)
+                    {
+                        try
+                        {
+                            v.Mute = false;
+                            v.Volume = restore;
+                        }
+                        catch { }
+                    }
+                    return (restore, false);
+                }
+            }
+            catch { }
+            return (0f, false);
+        }
+    }
+
+    void DisposeSessionsLocked()
+    {
+        foreach (var grp in _groups.Values)
+        {
+            foreach (var c in grp.Controls)
+                try { c.Dispose(); } catch { }
+            grp.Controls.Clear();
+            grp.Volumes.Clear();
+        }
+        _groups.Clear();
+        try { _dev?.Dispose(); } catch { }
+        _dev = null;
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            DisposeSessionsLocked();
         }
     }
 }

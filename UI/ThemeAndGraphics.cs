@@ -19,6 +19,9 @@ static class ThemeAndGraphics
         return new Font(SystemFonts.MessageBoxFont!.FontFamily, size, style);
     }
 
+    public static Font PickMonoFont(float size, FontStyle style = FontStyle.Regular) =>
+        PickFont(new[] { "Cascadia Mono", "Consolas", "Segoe UI" }, size, style);
+
     public static bool IsLightTheme(ThemeOverride mode) => mode switch
     {
         ThemeOverride.Light => true,
@@ -69,8 +72,8 @@ static class ThemeAndGraphics
         return c;
     }
 
-    // Extract primary and secondary accent colors from cover art via 24 hue buckets
-    public static (Color Primary, Color Secondary) ExtractCoverPalette(Bitmap src)
+    // Extract dominant accent color from cover art via 24 hue buckets
+    public static Color ExtractCoverAccent(Bitmap src)
     {
         const int Size = 32;
         using var small = new Bitmap(Size, Size, PixelFormat.Format32bppArgb);
@@ -145,90 +148,21 @@ static class ThemeAndGraphics
             }
         }
 
-        Color primary;
         if (best >= 0 && sumW[best] > 0)
         {
-            primary = Color.FromArgb(
+            return Color.FromArgb(
                 Math.Clamp((int)(sumR[best] / sumW[best]), 0, 255),
                 Math.Clamp((int)(sumG[best] / sumW[best]), 0, 255),
                 Math.Clamp((int)(sumB[best] / sumW[best]), 0, 255));
         }
-        else if (fallbackW > 0)
+        if (fallbackW > 0)
         {
-            primary = Color.FromArgb(
+            return Color.FromArgb(
                 Math.Clamp((int)(fallbackR / fallbackW), 0, 255),
                 Math.Clamp((int)(fallbackG / fallbackW), 0, 255),
                 Math.Clamp((int)(fallbackB / fallbackW), 0, 255));
         }
-        else
-        {
-            primary = SystemAccent();
-        }
-
-        // Find strongest distinct secondary color bucket (>= 45° away in hue)
-        int second = -1;
-        double secondScore = 0;
-        if (best >= 0)
-        {
-            for (int i = 0; i < Buckets; i++)
-            {
-                int dist = Math.Min(Math.Abs(i - best), Buckets - Math.Abs(i - best));
-                if (dist < 3) continue;
-                double score = sumW[i] + 0.30 * (sumW[(i + Buckets - 1) % Buckets] + sumW[(i + 1) % Buckets]);
-                if (score > secondScore && sumW[i] > 0.18)
-                {
-                    secondScore = score;
-                    second = i;
-                }
-            }
-        }
-
-        Color secondary = (second >= 0 && sumW[second] > 0)
-            ? Color.FromArgb(
-                Math.Clamp((int)(sumR[second] / sumW[second]), 0, 255),
-                Math.Clamp((int)(sumG[second] / sumW[second]), 0, 255),
-                Math.Clamp((int)(sumB[second] / sumW[second]), 0, 255))
-            : ShiftHue(primary, 32f);
-
-        return (primary, secondary);
-    }
-
-    public static Color ExtractVibrantColor(Bitmap src) => ExtractCoverPalette(src).Primary;
-
-    public static Color ShiftHue(Color c, float degrees)
-    {
-        float r = c.R / 255f, g = c.G / 255f, b = c.B / 255f;
-        float max = Math.Max(r, Math.Max(g, b));
-        float min = Math.Min(r, Math.Min(g, b));
-        float d = max - min;
-
-        float h = 0f;
-        if (d > 0.0001f)
-        {
-            if (max == r) h = 60f * (((g - b) / d) % 6f);
-            else if (max == g) h = 60f * (((b - r) / d) + 2f);
-            else h = 60f * (((r - g) / d) + 4f);
-        }
-        h = (h + degrees + 360f) % 360f;
-        float s = max <= 0.0001f ? 0f : d / max;
-        float v = max;
-
-        float cx = v * s;
-        float x = cx * (1f - Math.Abs((h / 60f) % 2f - 1f));
-        float m = v - cx;
-        (float r1, float g1, float b1) = h switch
-        {
-            < 60f => (cx, x, 0f),
-            < 120f => (x, cx, 0f),
-            < 180f => (0f, cx, x),
-            < 240f => (0f, x, cx),
-            < 300f => (x, 0f, cx),
-            _ => (cx, 0f, x)
-        };
-        return Color.FromArgb(
-            Math.Clamp((int)Math.Round((r1 + m) * 255f), 0, 255),
-            Math.Clamp((int)Math.Round((g1 + m) * 255f), 0, 255),
-            Math.Clamp((int)Math.Round((b1 + m) * 255f), 0, 255));
+        return SystemAccent();
     }
 
     public static GraphicsPath RoundRect(Rectangle r, int radius)
@@ -344,10 +278,10 @@ static class ThemeAndGraphics
                 }
             }
 
-            // Vertical alpha fade-out to zero at bottom
+            // Subtle vertical alpha fade-out so blurred cover warms the upper stage without fighting chrome
             float peakAlpha = backdropActive
-                ? (light ? 0.20f : 0.26f)
-                : (light ? 0.24f : 0.34f);
+                ? (light ? 0.13f : 0.16f)
+                : (light ? 0.16f : 0.20f);
 
             for (int y = 0; y < S; y++)
             {
@@ -374,102 +308,23 @@ static class ThemeAndGraphics
         g.InterpolationMode = prevInterp;
     }
 
-    public static void DrawRadialGlow(Graphics g, Rectangle bounds, Color color, int centerAlpha)
-    {
-        if (bounds.Width <= 2 || bounds.Height <= 2 || centerAlpha <= 0) return;
-        int a = Math.Clamp(centerAlpha, 0, 255);
-        using var path = new GraphicsPath();
-        path.AddEllipse(bounds);
-        using var pgb = new PathGradientBrush(path);
-        var blend = new ColorBlend(4)
-        {
-            Colors = new[]
-            {
-                Color.FromArgb(0, color),
-                Color.FromArgb((int)(a * 0.22), color),
-                Color.FromArgb((int)(a * 0.68), color),
-                Color.FromArgb(a, color)
-            },
-            Positions = new[] { 0f, 0.35f, 0.72f, 1f }
-        };
-        pgb.InterpolationColors = blend;
-        g.FillPath(pgb, path);
-    }
-
-    public static void DrawGlassBorder(Graphics g, Rectangle bounds, int radius, Color accent, bool light, bool crystalGlass = false)
+    public static void DrawGlassBorder(Graphics g, Rectangle bounds, int radius, bool light, bool crystalGlass = false)
     {
         if (bounds.Width <= 4 || bounds.Height <= 4) return;
         var rect = new Rectangle(bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
         using var path = RoundRect(rect, radius);
-        using var lg = new LinearGradientBrush(bounds, Color.White, Color.White, 135f);
-        if (crystalGlass)
-        {
-            lg.InterpolationColors = light
-                ? new ColorBlend(3)
-                {
-                    Colors = new[]
-                    {
-                        Color.FromArgb(235, 255, 255, 255),
-                        Color.FromArgb(110, Mix(accent, Color.White, 0.45)),
-                        Color.FromArgb(95, 255, 255, 255)
-                    },
-                    Positions = new[] { 0f, 0.45f, 1f }
-                }
-                : new ColorBlend(3)
-                {
-                    Colors = new[]
-                    {
-                        Color.FromArgb(180, 255, 255, 255),
-                        Color.FromArgb(95, Mix(accent, Color.White, 0.55)),
-                        Color.FromArgb(62, 255, 255, 255)
-                    },
-                    Positions = new[] { 0f, 0.46f, 1f }
-                };
-        }
-        else
-        {
-            lg.InterpolationColors = light
-                ? new ColorBlend(3)
-                {
-                    Colors = new[]
-                    {
-                        Color.FromArgb(190, 255, 255, 255),
-                        Color.FromArgb(72, accent),
-                        Color.FromArgb(50, 0, 0, 0)
-                    },
-                    Positions = new[] { 0f, 0.48f, 1f }
-                }
-                : new ColorBlend(3)
-                {
-                    Colors = new[]
-                    {
-                        Color.FromArgb(92, 255, 255, 255),
-                        Color.FromArgb(58, Mix(accent, Color.White, 0.35)),
-                        Color.FromArgb(26, 255, 255, 255)
-                    },
-                    Positions = new[] { 0f, 0.45f, 1f }
-                };
-        }
-        using var pen = new Pen(lg, 1f);
+
+        Color borderCol = light
+            ? Color.FromArgb(crystalGlass ? 32 : 24, 0, 0, 0)
+            : Color.FromArgb(crystalGlass ? 36 : 24, 255, 255, 255);
+        using var pen = new Pen(borderCol, 1f);
         g.DrawPath(pen, path);
 
-        if (crystalGlass && bounds.Width > 8 && bounds.Height > 8)
+        // Subtle 1px top catchlight on dark translucent surfaces
+        if (!light && bounds.Width > radius * 2 + 4)
         {
-            var innerRect = new Rectangle(bounds.X + 1, bounds.Y + 1, bounds.Width - 3, bounds.Height - 3);
-            using var innerPath = RoundRect(innerRect, Math.Max(2, radius - 1));
-            using var innerLg = new LinearGradientBrush(bounds, Color.White, Color.White, 135f);
-            innerLg.InterpolationColors = new ColorBlend(3)
-            {
-                Colors = new[]
-                {
-                    Color.FromArgb(light ? 95 : 52, 255, 255, 255),
-                    Color.FromArgb(0, 255, 255, 255),
-                    Color.FromArgb(light ? 35 : 42, 0, 0, 0)
-                },
-                Positions = new[] { 0f, 0.50f, 1f }
-            };
-            using var innerPen = new Pen(innerLg, 1f);
-            g.DrawPath(innerPen, innerPath);
+            using var topPen = new Pen(Color.FromArgb(crystalGlass ? 46 : 26, 255, 255, 255), 1f);
+            g.DrawLine(topPen, bounds.X + radius, bounds.Y, bounds.Right - radius - 1, bounds.Y);
         }
     }
 
@@ -477,27 +332,13 @@ static class ThemeAndGraphics
     {
         if (bounds.Width <= 4 || bounds.Height <= 4) return;
 
-        using (var diag = new LinearGradientBrush(bounds, Color.Transparent, Color.Transparent, 128f))
-        {
-            diag.InterpolationColors = new ColorBlend(4)
-            {
-                Colors = new[]
-                {
-                    Color.FromArgb(light ? 88 : 42, 255, 255, 255),
-                    Color.FromArgb(light ? 30 : 14, 255, 255, 255),
-                    Color.FromArgb(0, 255, 255, 255),
-                    Color.FromArgb(light ? 20 : 16, 255, 255, 255)
-                },
-                Positions = new[] { 0f, 0.28f, 0.58f, 1f }
-            };
-            g.FillRectangle(diag, bounds);
-        }
-
-        // Crisp top-edge specular glass highlight bar
-        int topH = Math.Max(14, Math.Min(36, bounds.Height / 5));
-        var topBand = new Rectangle(bounds.X, bounds.Y, bounds.Width, topH);
-        using var topBr = new LinearGradientBrush(topBand, Color.FromArgb(light ? 115 : 44, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f);
-        g.FillRectangle(topBr, topBand);
+        // Restrained frosted depth gradient without glossy diagonal stripes
+        using var wash = new LinearGradientBrush(
+            bounds,
+            Color.FromArgb(light ? 26 : 16, 255, 255, 255),
+            Color.FromArgb(light ? 6 : 8, light ? Color.White : Color.Black),
+            90f);
+        g.FillRectangle(wash, bounds);
     }
 
     // Reset PixelOffsetMode.HighQuality during 1:1 blit so GDI+ doesn't shift by -0.5px and soften cached bitmaps
@@ -535,8 +376,8 @@ static class ThemeAndGraphics
             g.Clear(Color.Transparent);
 
             var bgRect = new Rectangle(1, 1, S - 2, S - 2);
-            using (var path = RoundRect(bgRect, 8))
-            using (var br = new LinearGradientBrush(bgRect, accent, Mix(accent, Color.Black, 0.30), 42f))
+            using (var path = RoundRect(bgRect, 7))
+            using (var br = new SolidBrush(accent))
                 g.FillPath(br, path);
 
             using var fg = new SolidBrush(Color.White);

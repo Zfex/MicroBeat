@@ -69,7 +69,6 @@ sealed class MediaController : IDisposable
     public Bitmap? Cover { get; private set; }
     public Bitmap? CoverSmall { get; private set; }
     public Color? CoverAccent { get; private set; }
-    public Color? CoverAccent2 { get; private set; }
     public TimeSpan Duration { get; private set; }
     public string? Aumid => _session?.SourceAppUserModelId;
     public string FriendlyAppName => FormatAppName(Aumid);
@@ -81,6 +80,7 @@ sealed class MediaController : IDisposable
     public bool ShuffleActive { get; private set; }
     public bool CanRepeat { get; private set; }
     public MediaPlaybackAutoRepeatMode RepeatMode { get; private set; } = MediaPlaybackAutoRepeatMode.None;
+    public int LastSkipDirection { get; private set; } = 1;
 
     TimeSpan _startTime;
     TimeSpan _pos;
@@ -272,7 +272,7 @@ sealed class MediaController : IDisposable
             CanRepeat = false;
             ShuffleActive = false;
             RepeatMode = MediaPlaybackAutoRepeatMode.None;
-            ReplaceCover(null, null, null, null);
+            ReplaceCover(null, null, null);
             SessionSwitched?.Invoke();
             if (listChanged) SessionsListChanged?.Invoke();
             StateChanged?.Invoke();
@@ -419,7 +419,7 @@ sealed class MediaController : IDisposable
                         {
                             _lastThumbHash = 0;
                             _lastThumbLen = 0;
-                            ReplaceCover(null, null, null, null);
+                            ReplaceCover(null, null, null);
                         }
                         StateChanged?.Invoke();
                     }
@@ -460,7 +460,6 @@ sealed class MediaController : IDisposable
                 Bitmap? bmp = null;
                 Bitmap? bmpSmall = null;
                 Color? col = null;
-                Color? col2 = null;
                 try
                 {
                     using var decodeStream = new MemoryStream(thumbBytes, 0, thumbLen, writable: false);
@@ -488,9 +487,7 @@ sealed class MediaController : IDisposable
                         g.DrawImage(bmp, new Rectangle(0, 0, SmallSize, SmallSize));
                     }
 
-                    var (primary, secondary) = ThemeAndGraphics.ExtractCoverPalette(bmpSmall);
-                    col = primary;
-                    col2 = secondary;
+                    col = ThemeAndGraphics.ExtractCoverAccent(bmpSmall);
                 }
                 catch
                 {
@@ -499,7 +496,6 @@ sealed class MediaController : IDisposable
                     bmp = null;
                     bmpSmall = null;
                     col = null;
-                    col2 = null;
                 }
 
                 if (_disposed || seq != Volatile.Read(ref _propsSeq) || sessionGen != Volatile.Read(ref _sessionGen))
@@ -519,7 +515,7 @@ sealed class MediaController : IDisposable
                     }
                     Volatile.Write(ref _lastThumbLen, thumbLen);
                     Volatile.Write(ref _lastThumbHash, thumbHash);
-                    ReplaceCover(bmp, bmpSmall, col, col2);
+                    ReplaceCover(bmp, bmpSmall, col);
                     StateChanged?.Invoke();
                 });
             }
@@ -788,14 +784,13 @@ sealed class MediaController : IDisposable
         return p;
     }
 
-    void ReplaceCover(Bitmap? next, Bitmap? nextSmall, Color? accent, Color? accent2)
+    void ReplaceCover(Bitmap? next, Bitmap? nextSmall, Color? accent)
     {
         var old = Cover;
         var oldSmall = CoverSmall;
         Cover = next;
         CoverSmall = nextSmall;
         CoverAccent = accent;
-        CoverAccent2 = accent2;
         old?.Dispose();
         oldSmall?.Dispose();
     }
@@ -804,6 +799,7 @@ sealed class MediaController : IDisposable
     {
         var s = _session;
         if (s == null) return Task.CompletedTask;
+        LastSkipDirection = -1;
         int gen = Volatile.Read(ref _sessionGen);
         int seqBefore = Volatile.Read(ref _propsSeq);
         return Task.Run(async () =>
@@ -856,6 +852,7 @@ sealed class MediaController : IDisposable
     {
         var s = _session;
         if (s == null) return Task.CompletedTask;
+        LastSkipDirection = 1;
         int gen = Volatile.Read(ref _sessionGen);
         int seqBefore = Volatile.Read(ref _propsSeq);
         return Task.Run(async () =>
@@ -1054,6 +1051,6 @@ sealed class MediaController : IDisposable
             catch { }
             _mgr = null;
         }
-        ReplaceCover(null, null, null, null);
+        ReplaceCover(null, null, null);
     }
 }

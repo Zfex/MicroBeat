@@ -8,7 +8,7 @@ sealed class SettingsForm : Form
     readonly PlayerBar _bar;
     AppSettings S => _bar.Settings;
 
-    readonly Font _fTitle, _fTab, _fLabel, _fPill, _fIcon;
+    readonly Font _fTitle, _fTab, _fLabel, _fPill, _fMono, _fIcon;
     bool _lastLight;
     BackdropMode _lastBackdrop;
     bool _backdropActive;
@@ -77,6 +77,7 @@ sealed class SettingsForm : Form
         _fTab = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.75f);
         _fLabel = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Small Semibold", "Segoe UI Semibold", "Segoe UI" }, 8.5f);
         _fPill = ThemeAndGraphics.PickFont(new[] { "Segoe UI Variable Text", "Segoe UI" }, 8.5f);
+        _fMono = ThemeAndGraphics.PickMonoFont(8.0f);
         _fIcon = ThemeAndGraphics.PickFont(new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" }, 9.5f);
 
         _animTimer.Tick += OnAnimTick;
@@ -487,18 +488,18 @@ sealed class SettingsForm : Form
         _labels.Clear();
         _dividerRect = Rectangle.Empty;
 
-        int w = P(436);
+        int w = P(432);
         int pad = P(20);
         int contentW = w - 2 * pad;
 
-        // Header
+        // Header (4px grid)
         int headerH = P(44);
         _headerRect = new Rectangle(0, 0, w, headerH);
         int closeSize = P(28);
-        _closeBtnRect = new Rectangle(w - pad + P(4) - closeSize, (headerH - closeSize) / 2, closeSize, closeSize);
+        _closeBtnRect = new Rectangle(w - pad - closeSize + P(4), (headerH - closeSize) / 2, closeSize, closeSize);
 
         // Segmented tab bar (3 equal tabs)
-        int tabY = headerH + P(6);
+        int tabY = headerH + P(4);
         int tabH = P(32);
         _tabTrackRect = new Rectangle(pad, tabY, contentW, tabH);
         int tabPad = P(3);
@@ -511,16 +512,16 @@ sealed class SettingsForm : Form
             _tabRects[i] = new Rectangle(tx, tabY + tabPad, tw, tabH - tabPad * 2);
         }
 
-        int y = _tabTrackRect.Bottom + P(14);
+        int y = _tabTrackRect.Bottom + P(16);
 
         void AddOptionRow(string title, (string Text, bool Selected, Action OnClick)[] options)
         {
             int lblH = P(16);
             _labels.Add(new RowLabel(new Rectangle(pad, y, contentW, lblH), title));
-            y += lblH + P(5);
+            y += lblH + P(6);
 
-            int pillH = P(29);
-            int gap = P(6);
+            int pillH = P(28);
+            int gap = P(8);
             int count = options.Length;
             int pillW = (contentW - gap * (count - 1)) / count;
             for (int i = 0; i < count; i++)
@@ -530,13 +531,13 @@ sealed class SettingsForm : Form
                 var rect = new Rectangle(px, y, actualW, pillH);
                 _pills.Add(new PillHit(rect, options[i].Text, options[i].Selected, options[i].OnClick));
             }
-            y += pillH + P(11);
+            y += pillH + P(12);
         }
 
         void AddDivider()
         {
-            _dividerRect = new Rectangle(pad, y + P(1), contentW, 1);
-            y += P(10);
+            _dividerRect = new Rectangle(pad, y + P(2), contentW, 1);
+            y += P(12);
         }
 
         void AddToggleRow(string key, string label, bool val, Action onToggle)
@@ -545,11 +546,11 @@ sealed class SettingsForm : Form
                 _toggleAnim[key] = val ? 1f : 0f;
 
             int rowH = P(32);
-            int swW = P(40), swH = P(20);
-            var rowRect = new Rectangle(pad - P(6), y, contentW + P(12), rowH);
+            int swW = P(38), swH = P(20);
+            var rowRect = new Rectangle(pad - P(8), y, contentW + P(16), rowH);
             var swRect = new Rectangle(pad + contentW - swW, y + (rowH - swH) / 2, swW, swH);
             _toggles.Add(new ToggleHit(key, rowRect, swRect, label, val, onToggle));
-            y += rowH + P(3);
+            y += rowH + P(4);
         }
 
         if (_activeTab == 0)
@@ -595,6 +596,12 @@ sealed class SettingsForm : Form
 
             AddDivider();
 
+            AddToggleRow("taskbarViz", Strings.TaskbarVisualizer, S.TaskbarVisualizer, () =>
+            {
+                S.TaskbarVisualizer = !S.TaskbarVisualizer;
+                _bar.ApplySettingsUpdate();
+                RefreshSelf();
+            });
             AddToggleRow("taskbarLyrics", Strings.TaskbarLyrics, S.TaskbarLyrics, () =>
             {
                 S.TaskbarLyrics = !S.TaskbarLyrics;
@@ -645,8 +652,7 @@ sealed class SettingsForm : Form
             AddOptionRow(Strings.VisualizerStyleTitle, new (string, bool, Action)[]
             {
                 (Strings.VisualizerBars, S.VisualizerStyle == VisualizerStyle.Bars, () => ApplyVisualizerStyle(VisualizerStyle.Bars)),
-                (Strings.VisualizerWave, S.VisualizerStyle == VisualizerStyle.MirrorWave, () => ApplyVisualizerStyle(VisualizerStyle.MirrorWave)),
-                (Strings.VisualizerPulse, S.VisualizerStyle == VisualizerStyle.AmbientPulse, () => ApplyVisualizerStyle(VisualizerStyle.AmbientPulse))
+                (Strings.VisualizerWave, S.VisualizerStyle == VisualizerStyle.MirrorWave, () => ApplyVisualizerStyle(VisualizerStyle.MirrorWave))
             });
 
             AddDivider();
@@ -663,9 +669,21 @@ sealed class SettingsForm : Form
                 _bar.ApplySettingsUpdate(notifyFlyout: true);
                 RefreshSelf();
             });
+            AddToggleRow("vinyl", Strings.VinylCover, S.VinylCover, () =>
+            {
+                S.VinylCover = !S.VinylCover;
+                _bar.ApplySettingsUpdate(notifyFlyout: true);
+                RefreshSelf();
+            });
             AddToggleRow("visualizer", Strings.SpectrumVisualizer, S.ShowVisualizer, () =>
             {
                 S.ShowVisualizer = !S.ShowVisualizer;
+                _bar.ApplySettingsUpdate(notifyFlyout: true);
+                RefreshSelf();
+            });
+            AddToggleRow("hwAccel", Strings.HardwareAcceleration(S.HardwareAcceleration ? Direct2DDevice.BackendLabel : "GDI+"), S.HardwareAcceleration, () =>
+            {
+                S.HardwareAcceleration = !S.HardwareAcceleration;
                 _bar.ApplySettingsUpdate(notifyFlyout: true);
                 RefreshSelf();
             });
@@ -762,11 +780,11 @@ sealed class SettingsForm : Form
 
     bool IsPresetCrystalGlass() =>
         S.Backdrop == BackdropMode.Glass && S.DynamicAccent && S.BlurredCoverBackdrop
-        && S.ShowVisualizer && S.VisualizerStyle == VisualizerStyle.AmbientPulse && !S.CompactFlyout;
+        && S.ShowVisualizer && S.VisualizerStyle == VisualizerStyle.Bars && !S.CompactFlyout;
 
     bool IsPresetMinimal280() =>
         S.Backdrop == BackdropMode.Mica && S.BarWidth == 280 && S.CompactFlyout
-        && !S.ShowVisualizer && !S.BlurredCoverBackdrop && !S.TaskbarLyrics;
+        && !S.ShowVisualizer && !S.BlurredCoverBackdrop && !S.VinylCover && !S.TaskbarLyrics;
 
     bool IsPresetKaraoke() =>
         S.Backdrop == BackdropMode.Acrylic && S.BarWidth == 440 && S.TaskbarLyrics
@@ -778,8 +796,9 @@ sealed class SettingsForm : Form
         S.Theme = ThemeOverride.System;
         S.DynamicAccent = true;
         S.BlurredCoverBackdrop = true;
+        S.TaskbarVisualizer = true;
         S.ShowVisualizer = true;
-        S.VisualizerStyle = VisualizerStyle.AmbientPulse;
+        S.VisualizerStyle = VisualizerStyle.Bars;
         S.CompactFlyout = false;
         S.BarWidth = 360;
         S.VerticalMargin = 5;
@@ -793,7 +812,9 @@ sealed class SettingsForm : Form
         S.VerticalMargin = 4;
         S.CompactFlyout = true;
         S.ShowVisualizer = false;
+        S.TaskbarVisualizer = false;
         S.BlurredCoverBackdrop = false;
+        S.VinylCover = false;
         S.TaskbarLyrics = false;
         S.EnableMarquee = true;
         ApplyFullPresetRefresh();
@@ -924,53 +945,34 @@ sealed class SettingsForm : Form
         bool light = _bar.Light;
         bool crystalGlass = _backdropActive && S.Backdrop == BackdropMode.Glass;
 
-        // Subtle ambient top accent wash + specular sheen (or crystal diagonal reflection in Glass mode)
-        var topTint = new Rectangle(0, 0, Width, P(120));
-        using (var lg = new LinearGradientBrush(topTint, Color.FromArgb(_backdropActive ? (light ? 24 : 34) : (light ? 30 : 46), accent), Color.FromArgb(0, accent), 90f))
-            g.FillRectangle(lg, topTint);
-
         if (crystalGlass)
-        {
             ThemeAndGraphics.DrawCrystalGlassOverlay(g, new Rectangle(0, 0, Width, Height), light);
-        }
-        else
-        {
-            var sheen = new Rectangle(0, 0, Width, P(44));
-            using var lg = new LinearGradientBrush(sheen, Color.FromArgb(light ? 65 : 18, Color.White), Color.FromArgb(0, Color.White), 90f);
-            g.FillRectangle(lg, sheen);
-        }
 
-        // Header badge + title + close button
+        // Quiet header: monochrome icon + title + close button (no colored badge tile, no top accent wash)
         int pad = P(20);
-        int bs = P(24);
-        var badge = new Rectangle(pad, (_headerRect.Height - bs) / 2, bs, bs);
-        using (var bp = ThemeAndGraphics.RoundRect(badge, P(6)))
-        using (var bbg = new LinearGradientBrush(badge, accent, ThemeAndGraphics.Mix(accent, Color.Black, 0.28), 42f))
-            g.FillPath(bbg, bp);
-
+        int ctrlRad = P(6);
         var centerFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding;
         var leftFlags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
 
-        ThemeAndGraphics.DrawText(g, "\uE790", _fIcon, badge, Color.White, centerFlags, _backdropActive, isLight: false);
+        var iconRect = new Rectangle(pad, 0, P(18), _headerRect.Height);
+        ThemeAndGraphics.DrawText(g, "\uE713", _fIcon, iconRect, fg2, leftFlags, _backdropActive, light);
 
-        var titleRect = new Rectangle(badge.Right + P(10), 0, _closeBtnRect.Left - badge.Right - P(16), _headerRect.Height);
-        ThemeAndGraphics.DrawText(g, Strings.SettingsWindowTitle, _fTitle, titleRect, fg, leftFlags, _backdropActive, light, dropShadow: true);
+        var titleRect = new Rectangle(iconRect.Right + P(6), 0, _closeBtnRect.Left - iconRect.Right - P(12), _headerRect.Height);
+        ThemeAndGraphics.DrawText(g, Strings.SettingsWindowTitle, _fTitle, titleRect, fg, leftFlags, _backdropActive, light);
 
         if (_hoverClose)
         {
-            using var cp = ThemeAndGraphics.RoundRect(_closeBtnRect, P(6));
-            using var cbr = new SolidBrush(Color.FromArgb(light ? 28 : 38, fg));
+            using var cp = ThemeAndGraphics.RoundRect(_closeBtnRect, ctrlRad);
+            using var cbr = new SolidBrush(Color.FromArgb(light ? 20 : 24, fg));
             g.FillPath(cbr, cp);
         }
         ThemeAndGraphics.DrawText(g, "\uE8BB", _fIcon, _closeBtnRect, _hoverClose ? fg : fg2, centerFlags, _backdropActive, light);
 
-        // Segmented tab bar with smooth animated sliding indicator + Fluent icons
-        using (var trackPath = ThemeAndGraphics.RoundRect(_tabTrackRect, P(9)))
+        // Segmented tab bar: neutral track + clean raised active surface (no gradient, no colored border, no extra bar)
+        using (var trackPath = ThemeAndGraphics.RoundRect(_tabTrackRect, P(8)))
         {
-            using var tbg = new SolidBrush(Color.FromArgb(crystalGlass ? (light ? 28 : 34) : (light ? 16 : 24), fg));
+            using var tbg = new SolidBrush(Color.FromArgb(light ? 14 : 18, fg));
             g.FillPath(tbg, trackPath);
-            using var tpen = new Pen(Color.FromArgb(light ? 28 : 36, Color.White), 1f);
-            g.DrawPath(tpen, trackPath);
         }
 
         int tabPad = P(3);
@@ -980,20 +982,12 @@ sealed class SettingsForm : Form
             _tabTrackRect.Y + tabPad,
             (int)Math.Round(singleW),
             _tabTrackRect.Height - tabPad * 2);
-        using (var indPath = ThemeAndGraphics.RoundRect(indRect, P(7)))
+        using (var indPath = ThemeAndGraphics.RoundRect(indRect, ctrlRad))
         {
-            using var ibr = new LinearGradientBrush(indRect,
-                Color.FromArgb(light ? 235 : 58, Color.White),
-                Color.FromArgb(light ? 200 : 32, Color.White), 90f);
+            using var ibr = new SolidBrush(light ? Color.FromArgb(240, Color.White) : Color.FromArgb(34, Color.White));
             g.FillPath(ibr, indPath);
-            using var ipen = new Pen(Color.FromArgb(light ? 120 : 145, accent), 1.1f);
+            using var ipen = new Pen(Color.FromArgb(light ? 22 : 26, fg), 1f);
             g.DrawPath(ipen, indPath);
-
-            // Subtle accent glow pill along bottom edge of active tab
-            int barW = Math.Max(P(16), indRect.Width / 3);
-            var barR = new Rectangle(indRect.X + (indRect.Width - barW) / 2, indRect.Bottom - P(2.5f), barW, P(2));
-            using var abr = new SolidBrush(accent);
-            g.FillRectangle(abr, barR);
         }
 
         string[] tabLabels = { Strings.TabWidget, Strings.TabAppearance, Strings.TabControls };
@@ -1004,18 +998,18 @@ sealed class SettingsForm : Form
             bool hov = _hoverTab == i && !sel;
             if (hov)
             {
-                using var hp = ThemeAndGraphics.RoundRect(_tabRects[i], P(7));
-                using var hbr = new SolidBrush(Color.FromArgb(light ? 16 : 22, fg));
+                using var hp = ThemeAndGraphics.RoundRect(_tabRects[i], ctrlRad);
+                using var hbr = new SolidBrush(Color.FromArgb(light ? 12 : 16, fg));
                 g.FillPath(hbr, hp);
             }
             var r = _tabRects[i];
             int textW = ThemeAndGraphics.MeasureTextWidth(tabLabels[i], sel ? _fTab : _fPill, _backdropActive);
-            int iconW = P(15);
-            int gap = P(5);
+            int iconW = P(14);
+            int gap = P(6);
             int totalW = Math.Min(r.Width - P(6), iconW + gap + textW);
             int sx = r.X + (r.Width - totalW) / 2;
 
-            Color icCol = sel ? accent : (hov ? fg : fg2);
+            Color icCol = sel ? fg : fg2;
             Color tc = sel ? fg : (hov ? fg : fg2);
             ThemeAndGraphics.DrawText(g, tabGlyphs[i], _fIcon, new Rectangle(sx, r.Y, iconW, r.Height), icCol, centerFlags, _backdropActive, light);
             ThemeAndGraphics.DrawText(g, tabLabels[i], sel ? _fTab : _fPill, new Rectangle(sx + iconW + gap, r.Y, Math.Max(10, totalW - iconW - gap), r.Height), tc,
@@ -1027,20 +1021,20 @@ sealed class SettingsForm : Form
         foreach (var lbl in _labels)
             ThemeAndGraphics.DrawText(g, lbl.Text, _fLabel, lbl.Rect, fg2, leftFlags, _backdropActive, light);
 
-        // Option pills
+        // Option controls (consistent 6px radius)
         var pillCenterFlags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding;
         for (int i = 0; i < _pills.Count; i++)
         {
             var pill = _pills[i];
             bool hover = _hoverPill == i;
-            using var path = ThemeAndGraphics.RoundRect(pill.Rect, P(7));
+            using var path = ThemeAndGraphics.RoundRect(pill.Rect, ctrlRad);
 
             if (pill.IsDanger)
             {
-                Color dangerCol = light ? Color.FromArgb(196, 43, 28) : Color.FromArgb(255, 118, 110);
-                using (var br = new SolidBrush(Color.FromArgb(hover ? 36 : 16, dangerCol)))
+                Color dangerCol = light ? Color.FromArgb(185, 45, 34) : Color.FromArgb(240, 118, 112);
+                using (var br = new SolidBrush(Color.FromArgb(hover ? 28 : 12, dangerCol)))
                     g.FillPath(br, path);
-                using (var borderP = new Pen(Color.FromArgb(hover ? 130 : 65, dangerCol), 1f))
+                using (var borderP = new Pen(Color.FromArgb(hover ? 95 : 48, dangerCol), 1f))
                     g.DrawPath(borderP, path);
                 ThemeAndGraphics.DrawText(g, pill.Label, _fPill, pill.Rect, dangerCol, pillCenterFlags, _backdropActive, light);
                 continue;
@@ -1049,8 +1043,8 @@ sealed class SettingsForm : Form
             Color fill = pill.Selected
                 ? accent
                 : hover
-                    ? Color.FromArgb(light ? 28 : 38, fg)
-                    : Color.FromArgb(light ? 14 : 20, fg);
+                    ? Color.FromArgb(light ? 22 : 28, fg)
+                    : Color.FromArgb(light ? 12 : 16, fg);
             using (var br = new SolidBrush(fill))
                 g.FillPath(br, path);
 
@@ -1060,20 +1054,20 @@ sealed class SettingsForm : Form
                 if (fw > 2)
                 {
                     var progRect = new Rectangle(pill.Rect.X, pill.Rect.Y, fw, pill.Rect.Height);
-                    using var pPath = ThemeAndGraphics.RoundRect(progRect, P(7));
-                    using var pBr = new SolidBrush(Color.FromArgb(light ? 75 : 95, accent));
+                    using var pPath = ThemeAndGraphics.RoundRect(progRect, ctrlRad);
+                    using var pBr = new SolidBrush(Color.FromArgb(light ? 70 : 88, accent));
                     g.FillPath(pBr, pPath);
                 }
             }
 
             if (!pill.Selected)
             {
-                using var borderP = new Pen(Color.FromArgb(light ? 26 : 32, fg), 1f);
+                using var borderP = new Pen(Color.FromArgb(light ? 20 : 24, fg), 1f);
                 g.DrawPath(borderP, path);
             }
 
             Color txtCol = pill.Selected
-                ? (accent.GetBrightness() > 0.62f ? Color.FromArgb(24, 24, 24) : Color.White)
+                ? (accent.GetBrightness() > 0.62f ? Color.FromArgb(20, 20, 24) : Color.White)
                 : fg;
             ThemeAndGraphics.DrawText(g, pill.Label, _fPill, pill.Rect, txtCol, pillCenterFlags, _backdropActive, pill.Selected ? accent.GetBrightness() > 0.62f : light);
         }
@@ -1081,28 +1075,28 @@ sealed class SettingsForm : Form
         // Divider
         if (!_dividerRect.IsEmpty)
         {
-            using var divPen = new Pen(Color.FromArgb(light ? 22 : 28, fg), 1f);
+            using var divPen = new Pen(Color.FromArgb(light ? 18 : 22, fg), 1f);
             g.DrawLine(divPen, _dividerRect.Left, _dividerRect.Top, _dividerRect.Right, _dividerRect.Top);
         }
 
-        // Toggle rows with smooth 60 FPS animated switch knobs
+        // Toggle rows
         for (int i = 0; i < _toggles.Count; i++)
         {
             var t = _toggles[i];
             if (_hoverToggle == i)
             {
-                using var hp = ThemeAndGraphics.RoundRect(t.RowRect, P(7));
-                using var hbr = new SolidBrush(Color.FromArgb(light ? 16 : 20, fg));
+                using var hp = ThemeAndGraphics.RoundRect(t.RowRect, ctrlRad);
+                using var hbr = new SolidBrush(Color.FromArgb(light ? 12 : 16, fg));
                 g.FillPath(hbr, hp);
             }
 
-            var lblRect = new Rectangle(t.RowRect.X + P(6), t.RowRect.Y, t.SwitchRect.Left - t.RowRect.X - P(14), t.RowRect.Height);
+            var lblRect = new Rectangle(t.RowRect.X + P(8), t.RowRect.Y, t.SwitchRect.Left - t.RowRect.X - P(16), t.RowRect.Height);
             ThemeAndGraphics.DrawText(g, t.Label, _fPill, lblRect, fg, leftFlags, _backdropActive, light);
 
             float anim = Math.Clamp(_toggleAnim.TryGetValue(t.Key, out var av) ? av : (t.Value ? 1f : 0f), 0f, 1f);
             using var swPath = ThemeAndGraphics.RoundRect(t.SwitchRect, t.SwitchRect.Height / 2);
 
-            Color offBg = Color.FromArgb(light ? 24 : 30, fg);
+            Color offBg = Color.FromArgb(light ? 22 : 26, fg);
             using (var br = new SolidBrush(offBg))
                 g.FillPath(br, swPath);
 
@@ -1114,8 +1108,8 @@ sealed class SettingsForm : Form
 
             if (anim < 0.98f)
             {
-                int ba = (int)Math.Round((light ? 75 : 95) * (1f - anim));
-                using var pen = new Pen(Color.FromArgb(ba, fg2), 1.2f);
+                int ba = (int)Math.Round((light ? 55 : 68) * (1f - anim));
+                using var pen = new Pen(Color.FromArgb(ba, fg2), 1f);
                 g.DrawPath(pen, swPath);
             }
 
@@ -1125,14 +1119,14 @@ sealed class SettingsForm : Form
             float kx = minX + (maxX - minX) * anim;
             float ky = t.SwitchRect.Y + (t.SwitchRect.Height - knob) / 2f;
 
-            Color onKnob = accent.GetBrightness() > 0.62f ? Color.FromArgb(24, 24, 24) : Color.White;
+            Color onKnob = accent.GetBrightness() > 0.62f ? Color.FromArgb(20, 20, 24) : Color.White;
             Color offKnob = light ? Color.FromArgb(95, 95, 102) : Color.FromArgb(215, 215, 222);
             Color knobCol = ThemeAndGraphics.Mix(offKnob, onKnob, anim);
             using (var kbr = new SolidBrush(knobCol))
                 g.FillEllipse(kbr, kx, ky, knob, knob);
         }
 
-        // Interactive hotkey binding rows
+        // Interactive hotkey binding rows rendered as clean keyboard keycaps
         for (int i = 0; i < _hotkeys.Count; i++)
         {
             var hk = _hotkeys[i];
@@ -1142,46 +1136,61 @@ sealed class SettingsForm : Form
 
             if (hov || rec)
             {
-                using var hp = ThemeAndGraphics.RoundRect(hk.RowRect, P(7));
-                using var hbr = new SolidBrush(Color.FromArgb(rec ? (light ? 26 : 36) : (light ? 14 : 18), rec ? accent : fg));
+                using var hp = ThemeAndGraphics.RoundRect(hk.RowRect, ctrlRad);
+                using var hbr = new SolidBrush(Color.FromArgb(rec ? (light ? 22 : 28) : (light ? 12 : 16), rec ? accent : fg));
                 g.FillPath(hbr, hp);
             }
 
-            var lblRect = new Rectangle(hk.RowRect.X + P(6), hk.RowRect.Y, hk.PillRect.Left - hk.RowRect.X - P(12), hk.RowRect.Height);
+            var lblRect = new Rectangle(hk.RowRect.X + P(8), hk.RowRect.Y, hk.PillRect.Left - hk.RowRect.X - P(12), hk.RowRect.Height);
             ThemeAndGraphics.DrawText(g, hk.Label, _fPill, lblRect, fg, leftFlags, _backdropActive, light);
 
-            using var pp = ThemeAndGraphics.RoundRect(hk.PillRect, P(6));
-            Color warnCol = light ? Color.FromArgb(200, 95, 20) : Color.FromArgb(255, 170, 90);
-            Color pillBg = rec
-                ? Color.FromArgb(light ? 44 : 62, accent)
-                : conflict
-                    ? Color.FromArgb(light ? 28 : 38, warnCol)
-                    : Color.FromArgb(hov ? (light ? 28 : 38) : (light ? 14 : 20), fg);
-            using (var pbr = new SolidBrush(pillBg))
-                g.FillPath(pbr, pp);
+            if (rec || conflict || !hk.Binding.IsEnabled)
+            {
+                using var pp = ThemeAndGraphics.RoundRect(hk.PillRect, P(5));
+                Color warnCol = light ? Color.FromArgb(190, 95, 24) : Color.FromArgb(245, 168, 86);
+                Color pillBg = rec ? Color.FromArgb(light ? 36 : 48, accent)
+                    : conflict ? Color.FromArgb(light ? 24 : 32, warnCol)
+                    : Color.FromArgb(light ? 10 : 14, fg);
+                using (var pbr = new SolidBrush(pillBg)) g.FillPath(pbr, pp);
+                Color pillBorder = rec ? accent : (conflict ? Color.FromArgb(150, warnCol) : Color.FromArgb(light ? 20 : 24, fg));
+                using (var ppen = new Pen(pillBorder, 1f)) g.DrawPath(ppen, pp);
 
-            Color pillBorder = rec
-                ? accent
-                : conflict
-                    ? Color.FromArgb(170, warnCol)
-                    : Color.FromArgb(hov ? (light ? 55 : 70) : (light ? 26 : 34), fg);
-            using (var ppen = new Pen(pillBorder, rec ? 1.3f : 1f))
-                g.DrawPath(ppen, pp);
+                string txt = rec ? Strings.HotkeyPressKeys : (conflict ? $"{hk.Binding.FormatDisplay()} · {Strings.HotkeyConflict}" : Strings.HotkeyNone);
+                Color tc = rec ? accent : (conflict ? warnCol : fg2);
+                ThemeAndGraphics.DrawText(g, txt, _fMono, hk.PillRect, tc, pillCenterFlags, _backdropActive, light);
+            }
+            else
+            {
+                // Draw individual keycaps aligned right inside hk.PillRect
+                string[] parts = hk.Binding.FormatDisplay().Split(" + ", StringSplitOptions.RemoveEmptyEntries);
+                int capH = P(21);
+                int capY = hk.PillRect.Y + (hk.PillRect.Height - capH) / 2;
+                int capGap = P(4);
+                int curRight = hk.PillRect.Right;
+                for (int k = parts.Length - 1; k >= 0; k--)
+                {
+                    string keyTxt = parts[k];
+                    int kw = Math.Max(P(22), ThemeAndGraphics.MeasureTextWidth(keyTxt, _fMono, _backdropActive) + P(12));
+                    int kx = curRight - kw;
+                    var capRect = new Rectangle(kx, capY, kw, capH);
+                    using (var cp = ThemeAndGraphics.RoundRect(capRect, P(4)))
+                    {
+                        using var cbr = new SolidBrush(Color.FromArgb(hov ? (light ? 24 : 30) : (light ? 14 : 20), fg));
+                        g.FillPath(cbr, cp);
+                        using var cpen = new Pen(Color.FromArgb(hov ? (light ? 44 : 52) : (light ? 26 : 32), fg), 1f);
+                        g.DrawPath(cpen, cp);
+                    }
+                    // Subtle bottom keycap bevel line
+                    using (var bpen = new Pen(Color.FromArgb(light ? 34 : 46, Color.Black), 1f))
+                        g.DrawLine(bpen, capRect.X + P(3), capRect.Bottom, capRect.Right - P(3), capRect.Bottom);
 
-            string pillTxt = rec
-                ? Strings.HotkeyPressKeys
-                : conflict
-                    ? $"{hk.Binding.FormatDisplay()} · {Strings.HotkeyConflict}"
-                    : hk.Binding.FormatDisplay();
-            Color txtCol = rec
-                ? (light ? accent : ThemeAndGraphics.Mix(accent, Color.White, 0.45))
-                : conflict
-                    ? warnCol
-                    : hk.Binding.IsEnabled ? fg : fg2;
-            ThemeAndGraphics.DrawText(g, pillTxt, _fLabel, hk.PillRect, txtCol, pillCenterFlags, _backdropActive, light);
+                    ThemeAndGraphics.DrawText(g, keyTxt, _fMono, capRect, fg, centerFlags, _backdropActive, light);
+                    curRight = kx - capGap;
+                }
+            }
         }
 
-        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), accent, light, crystalGlass);
+        ThemeAndGraphics.DrawGlassBorder(g, new Rectangle(0, 0, Width, Height), P(8), light, crystalGlass);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1336,6 +1345,7 @@ sealed class SettingsForm : Form
             _fTab.Dispose();
             _fLabel.Dispose();
             _fPill.Dispose();
+            _fMono.Dispose();
             _fIcon.Dispose();
         }
         base.Dispose(disposing);

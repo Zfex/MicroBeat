@@ -12,6 +12,7 @@ sealed class AudioVisualizer : IDisposable
     readonly object _stateLock = new();
     WasapiLoopbackCapture? _capture;
     int _generation;
+    int _consumerMask;
     volatile bool _wantRunning;
     volatile bool _running;
     volatile bool _disposed;
@@ -81,6 +82,63 @@ sealed class AudioVisualizer : IDisposable
             _binHi[b] = hi;
             _bandBoost[b] = 18f * (1f + b * 0.08f);
         }
+    }
+
+    public const int ConsumerBar = 1 << 0;
+    public const int ConsumerFlyout = 1 << 1;
+
+    public void SetConsumer(int consumerBit, bool active)
+    {
+        if (_disposed) return;
+
+        bool needStart = false;
+        bool needStop = false;
+        int gen = 0;
+        WasapiLoopbackCapture? capToStop = null;
+
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            int prev = _consumerMask;
+            int next = active ? (prev | consumerBit) : (prev & ~consumerBit);
+            if (next == prev && (next != 0) == _wantRunning) return;
+            _consumerMask = next;
+
+            if (next != 0 && !_wantRunning)
+            {
+                _wantRunning = true;
+                gen = ++_generation;
+                needStart = true;
+            }
+            else if (next == 0 && _wantRunning)
+            {
+                _wantRunning = false;
+                _running = false;
+                _generation++;
+                capToStop = _capture;
+                _capture = null;
+                needStop = true;
+            }
+        }
+
+        if (needStart)
+            _ = Task.Run(() => StartWorker(gen));
+        else if (needStop && capToStop != null)
+            _ = Task.Run(() => StopAndDisposeCapture(capToStop));
+    }
+
+    public bool TryReadRawLevels(Span<float> dest)
+    {
+        bool fresh = _running && (Environment.TickCount64 - Volatile.Read(ref _lastAudioTick) < 260);
+        if (!fresh)
+        {
+            dest.Clear();
+            return false;
+        }
+        float[] raw = Volatile.Read(ref _latestLevels);
+        int n = Math.Min(dest.Length, raw.Length);
+        raw.AsSpan(0, n).CopyTo(dest);
+        return true;
     }
 
     public void Start()
@@ -167,6 +225,7 @@ sealed class AudioVisualizer : IDisposable
                 {
                     _wantRunning = false;
                     _running = false;
+                    _consumerMask = 0;
                 }
             }
         }
@@ -179,6 +238,7 @@ sealed class AudioVisualizer : IDisposable
         {
             _wantRunning = false;
             _running = false;
+            _consumerMask = 0;
             _generation++;
             cap = _capture;
             _capture = null;

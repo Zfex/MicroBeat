@@ -35,8 +35,7 @@ enum AppLanguage
 enum VisualizerStyle
 {
     Bars = 0,
-    MirrorWave = 1,
-    AmbientPulse = 2
+    MirrorWave = 1
 }
 
 sealed class HotkeyBinding
@@ -100,6 +99,9 @@ sealed class AppSettings
     public bool ShowVisualizer { get; set; } = true;
     public VisualizerStyle VisualizerStyle { get; set; } = VisualizerStyle.Bars;
     public bool BlurredCoverBackdrop { get; set; } = true;
+    public bool VinylCover { get; set; } = false;
+    public bool TaskbarVisualizer { get; set; } = true;
+    public bool HardwareAcceleration { get; set; } = true;
     public bool CompactFlyout { get; set; } = false;
     public bool EnableMarquee { get; set; } = true;
     public bool DynamicAccent { get; set; } = true;
@@ -142,6 +144,9 @@ sealed class AppSettings
         ShowVisualizer = true;
         VisualizerStyle = VisualizerStyle.Bars;
         BlurredCoverBackdrop = true;
+        VinylCover = false;
+        TaskbarVisualizer = true;
+        HardwareAcceleration = true;
         CompactFlyout = false;
         EnableMarquee = true;
         DynamicAccent = true;

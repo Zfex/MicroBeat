@@ -96,6 +96,9 @@ static class NativeMethods
     public static extern bool IsIconic(IntPtr h);
 
     [DllImport("user32.dll")]
+    static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -243,6 +246,107 @@ static class NativeMethods
         IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
         IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, BLENDFUNCTION ftn);
 
+    [DllImport("winmm.dll")]
+    static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    static extern uint timeEndPeriod(uint uPeriod);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DEVMODEW
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    const int ENUM_CURRENT_SETTINGS = -1;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool EnumDisplaySettingsW(string? lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode);
+
+    static int _hiResTimerRefs;
+    static long _refreshRateTick;
+    static int _cachedRefreshHz = 60;
+
+    public static void AcquireHighResTimer()
+    {
+        if (Interlocked.Increment(ref _hiResTimerRefs) == 1)
+        {
+            try { timeBeginPeriod(1); } catch { }
+        }
+    }
+
+    public static void ReleaseHighResTimer()
+    {
+        int next = Interlocked.Decrement(ref _hiResTimerRefs);
+        if (next == 0)
+        {
+            try { timeEndPeriod(1); } catch { }
+        }
+        else if (next < 0)
+        {
+            Interlocked.Exchange(ref _hiResTimerRefs, 0);
+        }
+    }
+
+    public static int GetMonitorRefreshRateHz(Screen? screen = null)
+    {
+        long now = Environment.TickCount64;
+        if (_refreshRateTick != 0 && now - _refreshRateTick < 10_000)
+            return _cachedRefreshHz;
+
+        _refreshRateTick = now;
+        try
+        {
+            var dm = new DEVMODEW { dmSize = (ushort)Marshal.SizeOf<DEVMODEW>() };
+            string? dev = screen?.DeviceName;
+            if (EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, ref dm) && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360)
+            {
+                _cachedRefreshHz = (int)dm.dmDisplayFrequency;
+                return _cachedRefreshHz;
+            }
+        }
+        catch { }
+        _cachedRefreshHz = 60;
+        return 60;
+    }
+
+    public static int GetFrameIntervalMs(Screen? screen = null)
+    {
+        int hz = Math.Clamp(GetMonitorRefreshRateHz(screen), 60, 144);
+        return Math.Clamp((int)Math.Floor(1000.0 / hz), 7, 16);
+    }
+
     public const int DTT_TEXTCOLOR = 1 << 0;
     public const int DTT_GLOWSIZE = 1 << 11;
     public const int DTT_COMPOSITED = 1 << 13;
@@ -263,9 +367,12 @@ static class NativeMethods
     public const uint SWP_NOSIZE = 1;
     public const uint SWP_NOMOVE = 2;
     public const uint SWP_NOACTIVATE = 0x10;
+    public const int GWL_EXSTYLE = -20;
+    public const int WS_EX_TOPMOST = 0x00000008;
     public const int WS_EX_TRANSPARENT = 0x20;
     public const int WS_EX_TOOLWINDOW = 0x80;
     public const int WS_EX_NOACTIVATE = 0x08000000;
+    public const int SW_SHOWNOACTIVATE = 4;
     public const int SW_RESTORE = 9;
     public const uint GW_HWNDPREV = 3;
     public const int WM_HOTKEY = 0x0312;
@@ -307,6 +414,7 @@ static class NativeMethods
     {
         _shellPrefsReadTick = 0;
         _autoHideReadTick = 0;
+        _refreshRateTick = 0;
         _cachedTrayOwner = IntPtr.Zero;
         _cachedTrayChild = IntPtr.Zero;
     }
@@ -337,16 +445,55 @@ static class NativeMethods
         }
     }
 
+    public static bool IsTopMost(IntPtr handle) =>
+        handle != IntPtr.Zero && (GetWindowLong(handle, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
     public static bool IsWindowBehind(IntPtr handle, IntPtr other)
     {
         if (handle == IntPtr.Zero || other == IntPtr.Zero) return false;
         IntPtr cur = GetWindow(handle, GW_HWNDPREV);
-        for (int i = 0; i < 128 && cur != IntPtr.Zero; i++)
+        for (int i = 0; i < 2048 && cur != IntPtr.Zero; i++)
         {
             if (cur == other) return true;
             cur = GetWindow(cur, GW_HWNDPREV);
         }
         return false;
+    }
+
+    public static bool IsFullscreenAppCoveringMonitor(TaskbarInfo tb)
+    {
+        SHQueryUserNotificationState(out int st);
+        if (st != 2 && st != 3 && st != 4)
+            return false;
+
+        if (st == 4)
+            return true;
+
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == tb.Hwnd)
+            return false;
+
+        GetWindowThreadProcessId(fg, out uint pid);
+        if (pid == (uint)Environment.ProcessId)
+            return false;
+
+        var sb = new StringBuilder(64);
+        if (GetClassName(fg, sb, sb.Capacity) > 0)
+        {
+            string cls = sb.ToString();
+            if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+                or "NotifyIconOverflowWindow" or "TaskListThumbnailWnd"
+                or "Shell_InputSwitchTopLevelWindow" or "Windows.UI.Core.CoreWindow")
+                return false;
+        }
+
+        if (!IsWindowVisible(fg) || IsIconic(fg) || !GetWindowRect(fg, out var r))
+            return false;
+
+        const int Tol = 2;
+        var mon = tb.Screen.Bounds;
+        return r.Left <= mon.Left + Tol && r.Top <= mon.Top + Tol
+            && r.Right >= mon.Right - Tol && r.Bottom >= mon.Bottom - Tol;
     }
 
     public static void ApplyWindowCorners(IntPtr handle, bool hideBorder = false)
@@ -519,6 +666,29 @@ static class NativeMethods
         }, IntPtr.Zero);
 
         return found;
+    }
+
+    public static string TryGetProcessExecutablePath(uint pid)
+    {
+        if (pid == 0) return "";
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) return "";
+        try
+        {
+            var buf = new char[512];
+            int len = buf.Length;
+            if (!QueryFullProcessImageName(hProc, 0, buf, ref len) || len <= 0)
+                return "";
+            return new string(buf, 0, len);
+        }
+        catch
+        {
+            return "";
+        }
+        finally
+        {
+            CloseHandle(hProc);
+        }
     }
 
     static string TryGetProcessBaseName(uint pid, char[] buf)
