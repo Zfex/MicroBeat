@@ -338,7 +338,7 @@ sealed partial class FlyoutForm
                 if (isActive)
                 {
                     var pillRect = RectangleF.Inflate(lineRect, P(4), P(2));
-                    using var pillPath = RoundRectF(pillRect, P(8));
+                    using var pillPath = RoundRectF(pillRect, P(6));
                     using var pillBr = new SolidBrush(Color.FromArgb(Math.Clamp((int)(52 * edge * alpha), 0, 120), accent));
                     g.FillPath(pillBr, pillPath);
                 }

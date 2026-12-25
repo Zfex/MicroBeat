@@ -124,7 +124,7 @@ static class Strings
     public static string TaskbarLyrics => T("Караоке-строка на панели", "Taskbar karaoke lyrics");
     public static string TrackChangeToast => T("Мини-тост при смене трека", "Now Playing toast on track change");
     public static string GlobalHotkeys => T("Глобальные горячие клавиши", "Global hotkeys");
-    public static string HotkeysSectionTitle => T("Горячие клавиши (клик — изменить, Del — очистить)", "Hotkeys (click to rebind, Del to clear)");
+    public static string HotkeysHint => T("Клик — задать · Del — очистить", "Click to rebind · Del to clear");
     public static string HotkeyFlyoutLabel => T("Мини-плеер", "Mini-player");
     public static string HotkeyLyricsLabel => T("Текст песни", "Lyrics");
     public static string HotkeyVolUpLabel => T("Громкость плеера +", "Player volume +");

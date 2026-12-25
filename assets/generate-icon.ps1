@@ -29,93 +29,68 @@ function Render-MicroBeatBitmap {
         $s = [float]$size
         $pad = $s * 0.05
         $box = $s - 2.0 * $pad
-        $rad = $box * 0.26
+        $rad = $box * 0.24
         $bgRect = New-Object System.Drawing.RectangleF($pad, $pad, $box, $box)
 
-        # Vibrant indigo -> violet -> cyan squircle background
+        # Matte graphite tile with subtle single-neutral vertical tone step
         $bgPath = New-RoundedRectPath $pad $pad $box $box $rad
         try {
             $lg = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
                 $bgRect,
-                [System.Drawing.Color]::FromArgb(255, 79, 70, 229),
-                [System.Drawing.Color]::FromArgb(255, 6, 182, 212),
-                42.0)
+                [System.Drawing.Color]::FromArgb(255, 27, 27, 31),
+                [System.Drawing.Color]::FromArgb(255, 18, 18, 20),
+                90.0)
             try {
-                $blend = New-Object System.Drawing.Drawing2D.ColorBlend(3)
-                $blend.Colors = [System.Drawing.Color[]]@(
-                    [System.Drawing.Color]::FromArgb(255, 79, 70, 229),
-                    [System.Drawing.Color]::FromArgb(255, 139, 92, 246),
-                    [System.Drawing.Color]::FromArgb(255, 6, 182, 212)
-                )
-                $blend.Positions = [float[]]@(0.0, 0.52, 1.0)
-                $lg.InterpolationColors = $blend
                 $g.FillPath($lg, $bgPath)
             } finally { $lg.Dispose() }
 
-            # Subtle top gloss sheen
-            $sheenRect = New-Object System.Drawing.RectangleF($pad, $pad, $box, $box * 0.52)
-            $sheen = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
-                $sheenRect,
-                [System.Drawing.Color]::FromArgb(56, 255, 255, 255),
-                [System.Drawing.Color]::FromArgb(0, 255, 255, 255),
-                90.0)
-            try {
-                $g.SetClip($bgPath)
-                $g.FillRectangle($sheen, $sheenRect)
-                $g.ResetClip()
-            } finally { $sheen.Dispose() }
-
-            # Crisp translucent inner rim
+            # Quiet 1px neutral hairline rim (slightly brighter at top edge for matte bevel)
             if ($size -ge 24) {
-                $rimW = [Math]::Max(1.0, $s * 0.018)
-                $rimPath = New-RoundedRectPath ($pad + $rimW * 0.5) ($pad + $rimW * 0.5) ($box - $rimW) ($box - $rimW) ($rad - $rimW * 0.5)
-                $rimPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(65, 255, 255, 255), [float]$rimW)
-                try { $g.DrawPath($rimPen, $rimPath) } finally { $rimPen.Dispose(); $rimPath.Dispose() }
+                $rimW = [Math]::Max(1.0, [Math]::Round($s * 0.008))
+                $inset = $rimW * 0.5
+                $rimPath = New-RoundedRectPath ($pad + $inset) ($pad + $inset) ($box - $rimW) ($box - $rimW) ($rad - $inset)
+                $rimBrush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+                    $bgRect,
+                    [System.Drawing.Color]::FromArgb(36, 255, 255, 255),
+                    [System.Drawing.Color]::FromArgb(14, 255, 255, 255),
+                    90.0)
+                $rimPen = New-Object System.Drawing.Pen($rimBrush, [float]$rimW)
+                try { $g.DrawPath($rimPen, $rimPath) } finally { $rimPen.Dispose(); $rimBrush.Dispose(); $rimPath.Dispose() }
             }
         } finally { $bgPath.Dispose() }
 
-        # Helper to draw the beat bars + play triangle motif (for shadow + main white fill)
-        $drawGlyph = {
-            param([float]$ox, [float]$oy, [System.Drawing.Color]$col)
-            $br = New-Object System.Drawing.SolidBrush($col)
-            try {
-                # Beat bar 1 (short, left)
-                $b1w = [Math]::Max(1.6, $s * 0.082)
-                $b1h = $s * 0.24
-                $b1x = $s * 0.215 + $ox
-                $b1y = ($s - $b1h) * 0.5 + $oy
-                $p1 = New-RoundedRectPath $b1x $b1y $b1w $b1h ($b1w * 0.5)
-                try { $g.FillPath($br, $p1) } finally { $p1.Dispose() }
+        # Beat bars + rounded play triangle in flat off-white
+        $fgCol = [System.Drawing.Color]::FromArgb(255, 244, 244, 246)
+        $br = New-Object System.Drawing.SolidBrush($fgCol)
+        try {
+            # Beat bar 1 (short, left)
+            $b1w = [Math]::Max(1.6, $s * 0.082)
+            $b1h = $s * 0.24
+            $b1x = $s * 0.215
+            $b1y = ($s - $b1h) * 0.5
+            $p1 = New-RoundedRectPath $b1x $b1y $b1w $b1h ($b1w * 0.5)
+            try { $g.FillPath($br, $p1) } finally { $p1.Dispose() }
 
-                # Beat bar 2 (tall, middle-left)
-                $b2w = $b1w
-                $b2h = $s * 0.44
-                $b2x = $s * 0.345 + $ox
-                $b2y = ($s - $b2h) * 0.5 + $oy
-                $p2 = New-RoundedRectPath $b2x $b2y $b2w $b2h ($b2w * 0.5)
-                try { $g.FillPath($br, $p2) } finally { $p2.Dispose() }
+            # Beat bar 2 (tall, middle-left)
+            $b2w = $b1w
+            $b2h = $s * 0.44
+            $b2x = $s * 0.345
+            $b2y = ($s - $b2h) * 0.5
+            $p2 = New-RoundedRectPath $b2x $b2y $b2w $b2h ($b2w * 0.5)
+            try { $g.FillPath($br, $p2) } finally { $p2.Dispose() }
 
-                # Play triangle (right) with smooth rounded corners
-                $tri = [System.Drawing.PointF[]]@(
-                    (New-Object System.Drawing.PointF(([float]($s * 0.505 + $ox)), ([float]($s * 0.305 + $oy)))),
-                    (New-Object System.Drawing.PointF(([float]($s * 0.775 + $ox)), ([float]($s * 0.500 + $oy)))),
-                    (New-Object System.Drawing.PointF(([float]($s * 0.505 + $ox)), ([float]($s * 0.695 + $oy))))
-                )
-                $g.FillPolygon($br, $tri)
-                $roundW = [Math]::Max(1.2, $s * 0.055)
-                $pen = New-Object System.Drawing.Pen($col, [float]$roundW)
-                $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-                try { $g.DrawPolygon($pen, $tri) } finally { $pen.Dispose() }
-            } finally { $br.Dispose() }
-        }
-
-        # Soft drop shadow behind glyph
-        if ($size -ge 24) {
-            & $drawGlyph 0.0 ([float]($s * 0.025)) ([System.Drawing.Color]::FromArgb(55, 15, 10, 40))
-        }
-
-        # Crisp white foreground glyph
-        & $drawGlyph 0.0 0.0 ([System.Drawing.Color]::White)
+            # Play triangle (right) with smooth rounded corners
+            $tri = [System.Drawing.PointF[]]@(
+                (New-Object System.Drawing.PointF(([float]($s * 0.505)), ([float]($s * 0.305)))),
+                (New-Object System.Drawing.PointF(([float]($s * 0.775)), ([float]($s * 0.500)))),
+                (New-Object System.Drawing.PointF(([float]($s * 0.505)), ([float]($s * 0.695))))
+            )
+            $g.FillPolygon($br, $tri)
+            $roundW = [Math]::Max(1.2, $s * 0.055)
+            $pen = New-Object System.Drawing.Pen($fgCol, [float]$roundW)
+            $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+            try { $g.DrawPolygon($pen, $tri) } finally { $pen.Dispose() }
+        } finally { $br.Dispose() }
     } finally {
         $g.Dispose()
     }

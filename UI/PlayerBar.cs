@@ -417,10 +417,13 @@ sealed class PlayerBar : Form
 
     void UpdateTargetAccent(bool immediate)
     {
+        Color neutral = _light ? Color.FromArgb(24, 24, 27) : Color.FromArgb(236, 236, 240);
         Color raw = (Settings.DynamicAccent && Media.CoverAccent.HasValue)
             ? Media.CoverAccent.Value
-            : ThemeAndGraphics.SystemAccent();
-        _targetAccent = ThemeAndGraphics.AdjustAccentForTheme(raw, _light);
+            : neutral;
+        _targetAccent = (Settings.DynamicAccent && Media.CoverAccent.HasValue)
+            ? ThemeAndGraphics.AdjustAccentForTheme(raw, _light)
+            : neutral;
 
         if (immediate || !_accentInit)
         {
@@ -1828,7 +1831,7 @@ sealed class PlayerBar : Form
         int startX = badge.X + (badge.Width - (barW * bars + gap * (bars - 1))) / 2;
         int maxH = badge.Height - (int)(3 * s);
 
-        using var barBr = new SolidBrush(ThemeAndGraphics.Mix(_accent, Color.White, 0.55));
+        using var barBr = new SolidBrush(ThemeAndGraphics.Mix(_accent, Color.White, 0.45));
         for (int i = 0; i < bars; i++)
         {
             double v = Math.Clamp(0.18 + 0.82 * _barEq[i], 0.16, 1.0);

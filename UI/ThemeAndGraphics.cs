@@ -377,10 +377,14 @@ static class ThemeAndGraphics
 
             var bgRect = new Rectangle(1, 1, S - 2, S - 2);
             using (var path = RoundRect(bgRect, 7))
-            using (var br = new SolidBrush(accent))
+            {
+                using var br = new SolidBrush(Color.FromArgb(255, 24, 24, 28));
                 g.FillPath(br, path);
+                using var rim = new Pen(Color.FromArgb(38, 255, 255, 255), 1f);
+                g.DrawPath(rim, path);
+            }
 
-            using var fg = new SolidBrush(Color.White);
+            using var fg = new SolidBrush(Color.FromArgb(244, 244, 246));
 
             // Beat bar 1 (short)
             using (var b1 = RoundRect(new Rectangle(6, 12, 3, 8), 1))

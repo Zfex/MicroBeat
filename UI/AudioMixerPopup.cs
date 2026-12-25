@@ -724,7 +724,7 @@ sealed class AudioMixerPopup : Form
             {
                 var fillRect = new RectangleF(trackRect.X, trackRect.Y, Math.Max(th, fw), th);
                 using var fp = RoundRectF(fillRect, th * 0.5f);
-                Color fillCol = r.IsMaster ? accent : Color.FromArgb(light ? 200 : 215, fg);
+                Color fillCol = r.IsMaster ? accent : Color.FromArgb(light ? 195 : 210, fg);
                 using var fbr = new SolidBrush(fillCol);
                 g.FillPath(fbr, fp);
             }

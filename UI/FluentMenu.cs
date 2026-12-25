@@ -205,7 +205,7 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
         {
             var iconRect = new Rectangle(P(10), 0, P(22), e.Item.Height);
             Color col = isChecked
-                ? _getAccent()
+                ? Fg
                 : meta?.IsDanger == true
                     ? DangerFg
                     : e.Item.Enabled ? FgMuted : Color.FromArgb(100, FgMuted);
@@ -225,8 +225,12 @@ sealed class FluentMenuRenderer : ToolStripRenderer, IDisposable
         int bs = P(28);
         var badge = new Rectangle(P(10), (item.Height - bs) / 2, bs, bs);
         using (var path = ThemeAndGraphics.RoundRect(badge, P(6)))
-        using (var br = new SolidBrush(accent))
+        {
+            using var br = new SolidBrush(Color.FromArgb(255, 24, 24, 28));
             g.FillPath(br, path);
+            using var pen = new Pen(Color.FromArgb(34, 255, 255, 255), 1f);
+            g.DrawPath(pen, path);
+        }
 
         // MicroBeat glyph inside header badge (2 beat bars + play triangle)
         using (var fgBr = new SolidBrush(Color.White))
